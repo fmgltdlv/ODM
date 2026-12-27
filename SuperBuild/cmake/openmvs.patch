@@ -39,3 +39,261 @@ index 50809b9..6054e7b 100644
  	#if TD_VERBOSE != TD_VERBOSE_OFF
  	if (VERBOSITY_LEVEL > 2)
  		scene.ExportCamerasMLP(baseFileName+_T(".mlp"), baseFileName+_T(".ply"));
+diff --git a/apps/ReconstructMesh/ReconstructMesh.cpp b/apps/ReconstructMesh/ReconstructMesh.cpp
+index 2750f37..a2a3562 100644
+--- a/apps/ReconstructMesh/ReconstructMesh.cpp
++++ b/apps/ReconstructMesh/ReconstructMesh.cpp
+@@ -470,8 +470,14 @@ int main(int argc, LPCTSTR* argv)
+ 			VERBOSE("Mesh trimmed to ROI: %u vertices and %u faces removed (%s)",
+ 				numVertices-scene.mesh.vertices.size(), numFaces-scene.mesh.faces.size(), TD_TIMER_GET_FMT().c_str());
+ 		}
+-		const float fDecimate(OPT::nTargetFaceNum ? static_cast<float>(OPT::nTargetFaceNum) / scene.mesh.faces.size() : OPT::fDecimateMesh);
++		float fDecimate(OPT::nTargetFaceNum ? static_cast<float>(OPT::nTargetFaceNum) / scene.mesh.faces.size() : OPT::fDecimateMesh);
+ 		scene.mesh.Clean(1.f, OPT::fRemoveSpurious, OPT::bRemoveSpikes, OPT::nCloseHoles, OPT::nSmoothMesh, OPT::fEdgeLength, false);
++		if (fDecimate < 1) {
++			// most of the decimation can be done in parallel, leave the last part to the global one
++			const float nTargetFaces(fDecimate * scene.mesh.faces.size());
++			if (scene.mesh.DecimateBlocks(ROUND2INT<Mesh::FIndex>(nTargetFaces * 3)))
++				fDecimate = MINF(nTargetFaces / scene.mesh.faces.size(), 1.f);
++		}
+ 		scene.mesh.Clean(fDecimate, 0.f, OPT::bRemoveSpikes, OPT::nCloseHoles, 0u, 0.f, false); // extra cleaning trying to close more holes
+ 		scene.mesh.Clean(1.f, 0.f, false, 0u, 0u, 0.f, true); // extra cleaning to remove non-manifold problems created by closing holes
+ 		scene.obb = initialOBB;
+diff --git a/libs/MVS/Mesh.cpp b/libs/MVS/Mesh.cpp
+index 5b78fdd..bc24640 100644
+--- a/libs/MVS/Mesh.cpp
++++ b/libs/MVS/Mesh.cpp
+@@ -31,6 +31,8 @@
+ 
+ #include "Common.h"
+ #include "Mesh.h"
++#include <numeric>
++#include <utility>
+ // VCG: mesh reconstruction post-processing
+ #define _SILENCE_STDEXT_HASH_DEPRECATION_WARNINGS
+ #include <vcg/complex/complex.h>
+@@ -753,7 +755,212 @@ public:
+ 	typedef vcg::tri::TriEdgeCollapseQuadric<Mesh, VertexPair, TriEdgeCollapse, QHelper> TECQ;
+ 	inline TriEdgeCollapse(const VertexPair &p, int i, vcg::BaseParameterClass *pp) :TECQ(p, i, pp) {}
+ };
++
++// decimation classes used by DecimateBlocks(); VCG keeps its state in static variables
++// of these classes, so in order to run in parallel each block needs its own ones
++template <int BLOCK>
++class BlockQHelper
++{
++public:
++	BlockQHelper() {}
++	static void Init() {}
++	static vcg::math::Quadric<double> &Qd(Vertex &v) { return TD()[v]; }
++	static vcg::math::Quadric<double> &Qd(Vertex *v) { return TD()[*v]; }
++	static Vertex::ScalarType W(Vertex * /*v*/) { return 1.0; }
++	static Vertex::ScalarType W(Vertex & /*v*/) { return 1.0; }
++	static void Merge(Vertex & /*v_dest*/, Vertex const & /*v_del*/) {}
++	static QuadricTemp* &TDp() { static QuadricTemp *td; return td; }
++	static QuadricTemp &TD() { return *TDp(); }
++};
++template <int BLOCK>
++class BlockTriEdgeCollapse : public vcg::tri::TriEdgeCollapseQuadric<Mesh, VertexPair, BlockTriEdgeCollapse<BLOCK>, BlockQHelper<BLOCK> > {
++public:
++	typedef vcg::tri::TriEdgeCollapseQuadric<Mesh, VertexPair, BlockTriEdgeCollapse<BLOCK>, BlockQHelper<BLOCK> > TECQ;
++	inline BlockTriEdgeCollapse(const VertexPair &p, int i, vcg::BaseParameterClass *pp) :TECQ(p, i, pp) {}
++};
++
++// decimate the given mesh, keeping the vertices not marked as writable
++template <int BLOCK>
++void DecimateBlock(Mesh& mesh, int nTargetFaces)
++{
++	// same parameters as Mesh::Clean()
++	vcg::tri::TriEdgeCollapseQuadricParameter pp;
++	pp.QualityThr = 0.3;
++	pp.PreserveBoundary = false;
++	pp.PreserveTopology = false;
++	pp.QualityWeight = false;
++	pp.NormalCheck = false;
++	pp.OptimalPlacement = true;
++	pp.QualityQuadric = false;
++	vcg::math::Quadric<double> QZero;
++	QZero.SetZero();
++	QuadricTemp TD(mesh.vert, QZero);
++	BlockQHelper<BLOCK>::TDp() = &TD;
++	vcg::LocalOptimization<Mesh> DeciSession(mesh, &pp);
++	DeciSession.template Init< BlockTriEdgeCollapse<BLOCK> >();
++	DeciSession.SetTargetSimplices(nTargetFaces);
++	DeciSession.DoOptimization();
++	DeciSession.template Finalize< BlockTriEdgeCollapse<BLOCK> >();
++	BlockQHelper<BLOCK>::TDp() = NULL;
++}
++template <int... BLOCKS>
++void DecimateBlockN(int block, Mesh& mesh, int nTargetFaces, std::integer_sequence<int, BLOCKS...>)
++{
++	typedef void (*Function)(Mesh&, int);
++	static const Function functions[] = {&DecimateBlock<BLOCKS>...};
++	functions[block](mesh, nTargetFaces);
+ }
++}
++
++// decimate big meshes in parallel, by splitting them in blocks and
++// keeping the vertices shared by several blocks;
++// returns false if the mesh is too small and was not changed
++bool Mesh::DecimateBlocks(FIndex nTargetFaces)
++{
++	constexpr int nBlocksLog2 = 4;
++	constexpr int nBlocks = 1<<nBlocksLog2; // constant, such that the result does not depend on the number of threads
++	if (nTargetFaces >= faces.size()/2 || faces.size() < 500000)
++		return false;
++	TD_TIMER_STARTD();
++	// split the faces in blocks of equal size, each time in two along the longest direction
++	std::vector<FIndex> order(faces.size());
++	std::iota(order.begin(), order.end(), FIndex(0));
++	std::vector<size_t> bounds{0, order.size()};
++	for (int level=0; level<nBlocksLog2; ++level) {
++		const int nRanges((int)bounds.size()-1);
++		std::vector<size_t> newBounds(nRanges*2+1);
++		#ifdef MESH_USE_OPENMP
++		#pragma omp parallel for schedule(dynamic)
++		#endif
++		for (int r=0; r<nRanges; ++r) {
++			const size_t begin(bounds[r]), end(bounds[r+1]), middle((begin+end)/2);
++			const auto Center = [this](FIndex f, int axis) {
++				const Face& face = faces[f];
++				return vertices[face[0]][axis] + vertices[face[1]][axis] + vertices[face[2]][axis];
++			};
++			int axis(0); float extent(-1);
++			for (int a=0; a<3; ++a) {
++				float minC(FLT_MAX), maxC(-FLT_MAX);
++				for (size_t i=begin; i<end; ++i) {
++					const float c(Center(order[i], a));
++					if (minC > c) minC = c;
++					if (maxC < c) maxC = c;
++				}
++				if (extent < maxC-minC) {
++					extent = maxC-minC;
++					axis = a;
++				}
++			}
++			std::nth_element(order.begin()+begin, order.begin()+middle, order.begin()+end, [&](FIndex a, FIndex b) {
++				const float ca(Center(a, axis)), cb(Center(b, axis));
++				return ca < cb || (ca == cb && a < b);
++			});
++			newBounds[r*2] = begin;
++			newBounds[r*2+1] = middle;
++		}
++		newBounds.back() = order.size();
++		bounds.swap(newBounds);
++	}
++	// find the vertices used by several blocks
++	constexpr uint8_t UNUSED(255), SHARED(254);
++	std::vector<uint8_t> vertexBlock(vertices.size(), UNUSED);
++	for (int b=0; b<nBlocks; ++b) {
++		for (size_t i=bounds[b]; i<bounds[b+1]; ++i) {
++			const Face& face = faces[order[i]];
++			for (int v=0; v<3; ++v) {
++				uint8_t& block = vertexBlock[face[v]];
++				if (block == UNUSED)
++					block = (uint8_t)b;
++				else if (block != b)
++					block = SHARED;
++			}
++		}
++	}
++	// decimate each block
++	const double ratio((double)nTargetFaces/faces.size());
++	std::vector<VertexArr> blockVertices(nBlocks);
++	std::vector<VertexIdxArr> blockShared(nBlocks); // index in the original mesh of the first vertices of the block
++	std::vector<FaceArr> blockFaces(nBlocks);
++	#ifdef MESH_USE_OPENMP
++	#pragma omp parallel for schedule(dynamic)
++	#endif
++	for (int b=0; b<nBlocks; ++b) {
++		// collect the vertices, the shared ones first
++		std::vector<VIndex> indices;
++		indices.reserve((bounds[b+1]-bounds[b])*3);
++		for (size_t i=bounds[b]; i<bounds[b+1]; ++i)
++			for (int v=0; v<3; ++v)
++				indices.push_back(faces[order[i]][v]);
++		std::sort(indices.begin(), indices.end());
++		indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
++		const auto IsShared = [&](VIndex v) { return vertexBlock[v] == SHARED; };
++		const auto itOwn = std::stable_partition(indices.begin(), indices.end(), IsShared);
++		const size_t nShared(itOwn-indices.begin());
++		const auto LocalIndex = [&](VIndex v) {
++			return IsShared(v) ?
++				std::lower_bound(indices.begin(), itOwn, v)-indices.begin() :
++				std::lower_bound(itOwn, indices.end(), v)-indices.begin();
++		};
++		CLEAN::Mesh mesh;
++		vcg::tri::Allocator<CLEAN::Mesh>::AddVertices(mesh, indices.size());
++		for (size_t v=0; v<indices.size(); ++v) {
++			const Vertex& p = vertices[indices[v]];
++			mesh.vert[v].P() = CLEAN::Vertex::CoordType(p.x, p.y, p.z);
++			if (v < nShared)
++				mesh.vert[v].ClearW();
++		}
++		vcg::tri::Allocator<CLEAN::Mesh>::AddFaces(mesh, bounds[b+1]-bounds[b]);
++		for (size_t i=bounds[b]; i<bounds[b+1]; ++i)
++			for (int v=0; v<3; ++v)
++				mesh.face[i-bounds[b]].V(v) = &mesh.vert[LocalIndex(faces[order[i]][v])];
++		CLEAN::DecimateBlockN(b, mesh, (int)(ratio*(bounds[b+1]-bounds[b])), std::make_integer_sequence<int, nBlocks>());
++		// export the result
++		std::vector<VIndex> newIndices(mesh.vert.size(), NO_ID);
++		VertexArr& newVertices = blockVertices[b];
++		VertexIdxArr& shared = blockShared[b];
++		for (size_t v=0; v<mesh.vert.size(); ++v) {
++			if (mesh.vert[v].IsD())
++				continue;
++			newIndices[v] = newVertices.size();
++			const CLEAN::Vertex::CoordType& P = mesh.vert[v].cP();
++			newVertices.emplace_back(P[0], P[1], P[2]);
++			if (v < nShared)
++				shared.emplace_back(indices[v]);
++		}
++		for (const CLEAN::Face& face: mesh.face)
++			if (!face.IsD())
++				blockFaces[b].emplace_back(
++					newIndices[face.cV(0)-&mesh.vert[0]],
++					newIndices[face.cV(1)-&mesh.vert[0]],
++					newIndices[face.cV(2)-&mesh.vert[0]]);
++	}
++	// merge the blocks
++	MAYBEUNUSED const FIndex nOriginalFaces(faces.size());
++	std::vector<VIndex> sharedIndices(vertices.size(), NO_ID);
++	Release();
++	for (int b=0; b<nBlocks; ++b) {
++		std::vector<VIndex> newIndices(blockVertices[b].size());
++		FOREACH(v, blockVertices[b]) {
++			if (v < blockShared[b].size()) {
++				VIndex& idx = sharedIndices[blockShared[b][v]];
++				if (idx == NO_ID) {
++					idx = vertices.size();
++					vertices.emplace_back(blockVertices[b][v]);
++				}
++				newIndices[v] = idx;
++			} else {
++				newIndices[v] = vertices.size();
++				vertices.emplace_back(blockVertices[b][v]);
++			}
++		}
++		for (const Face& face: blockFaces[b])
++			faces.emplace_back(newIndices[face[0]], newIndices[face[1]], newIndices[face[2]]);
++		blockVertices[b].Release();
++		blockFaces[b].Release();
++	}
++	DEBUG_EXTRA("Mesh decimated in blocks: %u -> %u faces (%s)", nOriginalFaces, faces.size(), TD_TIMER_GET_FMT().c_str());
++	return true;
++} // DecimateBlocks
+ 
+ // decimate, clean and smooth mesh
+ // fDecimate factor is in range (0..1], if 1 no decimation takes place
+diff --git a/libs/MVS/Mesh.h b/libs/MVS/Mesh.h
+index 4358a1c..b514aad 100644
+--- a/libs/MVS/Mesh.h
++++ b/libs/MVS/Mesh.h
+@@ -192,6 +192,7 @@ public:
+ 
+ 	unsigned FixNonManifold(float magDisplacementDuplicateVertices=0.01f, VertexIdxArr* duplicatedVertices=NULL);
+ 	void Clean(float fDecimate=0.7f, float fSpurious=10.f, bool bRemoveSpikes=true, unsigned nCloseHoles=30, unsigned nSmoothMesh=2, float fEdgeLength=0, bool bLastClean=true);
++	bool DecimateBlocks(FIndex nTargetFaces);
+ 
+ 	void EnsureEdgeSize(float minEdge=-0.5f, float maxEdge=-4.f, float collapseRatio=0.2, float degenerate_angle_deg=150, int mode=1, int max_iters=50);
+ 
