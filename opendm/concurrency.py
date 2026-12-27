@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from vmem import virtual_memory
 import os
 import sys
@@ -102,6 +103,22 @@ def parallel_map(func, items, max_workers=1, single_thread_fallback=True):
         # Boring, single thread processing
         for q in items:
             process_one(q)
+
+
+@contextmanager
+def run_in_background(task):
+    """
+    Run a task (mostly waiting on an external program) while the body of the
+    with statement runs, then wait for it. If it fails it is run again on its
+    own, in case it ran out of memory because of the body.
+    """
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(task)
+        yield
+
+    if future.exception() is not None:
+        log.ODM_WARNING("A background task failed (%s), will retry it on its own" % future.exception())
+        task()
 
 
 def run_side_by_side(tasks):

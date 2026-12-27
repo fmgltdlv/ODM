@@ -560,11 +560,14 @@ class OSFMContext:
         else:
             log.ODM_WARNING("Tried to update configuration, but %s does not exist." % cfg_file)
 
-    def export_stats(self, rerun=False):
+    def export_stats(self, rerun=False, reconstruction_file=None):
         log.ODM_INFO("Export reconstruction stats")
         stats_path = self.path("stats", "stats.json")
         if not os.path.exists(stats_path) or rerun:
-            self.run("compute_statistics --diagram_max_points 100000")
+            command = "compute_statistics --diagram_max_points 100000"
+            if reconstruction_file is not None:
+                command += ' --reconstruction "%s"' % os.path.basename(reconstruction_file)
+            self.run(command)
         else:
             log.ODM_WARNING("Found existing reconstruction stats %s" % stats_path)
 

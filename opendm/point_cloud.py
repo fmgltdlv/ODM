@@ -137,6 +137,62 @@ def export_info_json(pointcloud_path, info_file_path):
 def export_summary_json(pointcloud_path, summary_file_path):
     system.run('pdal info --summary "{0}" > "{1}"'.format(pointcloud_path, summary_file_path))
 
+def rasterize_max(pointcloud_path, output_tif, resolution, dimension, srs, chunk_size=2000000):
+    """
+    Write an 8 bit raster where each cell holds the highest value of a dimension among
+    the points within resolution * sqrt(2) of the cell's center (255 where there are none).
+    Same as PDAL's writers.gdal with output_type=max, minus the other statistics that
+    it always computes.
+    """
+    import numpy as np
+    import pdal
+    from osgeo import gdal, osr
+
+    pipeline = pdal.Pipeline(json.dumps([pointcloud_path]))
+    bounds = next(iter(pipeline.quickinfo.values()))['bounds']
+    min_x, min_y = bounds['minx'], bounds['miny']
+    width = int((bounds['maxx'] - min_x) / resolution) + 1
+    height = int((bounds['maxy'] - min_y) / resolution) + 1
+
+    # Two cells of padding on each side, no bounds checking necessary. 0 means no points
+    stride = width + 4
+    grid = np.zeros((height + 4) * stride, dtype=np.uint16)
+
+    for points in pipeline.iterator(chunk_size=chunk_size):
+        x = (points['X'] - min_x) / resolution
+        y = (points['Y'] - min_y) / resolution
+        values = np.clip(points[dimension], 0, 254).astype(np.uint16) + 1
+
+        col = np.floor(x).astype(np.int64)
+        row = np.floor(y).astype(np.int64)
+        if len(col) > 0 and (col.min() < 0 or row.min() < 0 or col.max() >= width or row.max() >= height):
+            raise ValueError("Points outside of the point cloud's bounds")
+        x -= col + 0.5
+        y -= row + 0.5
+        cell = (row + 2) * stride + col + 2
+
+        for i in (-1, 0, 1):
+            for j in (-1, 0, 1):
+                near = (x - j) ** 2 + (y - i) ** 2 < 2
+                np.maximum.at(grid, cell[near] + i * stride + j, values[near])
+
+    grid = grid.reshape(height + 4, stride)[2:-2, 2:-2][::-1]
+    raster = np.where(grid == 0, 255, grid - 1).astype(np.uint8)
+
+    ds = gdal.GetDriverByName('GTiff').Create(output_tif, width, height, 1, gdal.GDT_Byte)
+    if ds is None:
+        raise IOError("Cannot create %s" % output_tif)
+    ds.SetGeoTransform((min_x, resolution, 0, min_y + height * resolution, 0, -resolution))
+    if srs:
+        sr = osr.SpatialReference()
+        sr.ImportFromProj4(srs)
+        ds.SetProjection(sr.ExportToWkt())
+    band = ds.GetRasterBand(1)
+    band.SetNoDataValue(255)
+    band.WriteArray(raster)
+    band = None
+    ds = None
+
 def get_extent(input_point_cloud):
     fd, json_file = tempfile.mkstemp(suffix='.json')
     os.close(fd)

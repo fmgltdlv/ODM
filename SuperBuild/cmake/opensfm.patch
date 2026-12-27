@@ -1,3 +1,53 @@
+diff --git a/opensfm/actions/compute_statistics.py b/opensfm/actions/compute_statistics.py
+index 16e6cce6..8f214955 100644
+--- a/opensfm/actions/compute_statistics.py
++++ b/opensfm/actions/compute_statistics.py
+@@ -9,15 +9,20 @@ from opensfm.dataset import DataSet
+ logger: logging.Logger = logging.getLogger(__name__)
+ 
+ 
+-def run_dataset(data: DataSet, diagram_max_points: int = -1) -> None:
++def run_dataset(
++    data: DataSet,
++    diagram_max_points: int = -1,
++    reconstruction_filename: str | None = None,
++) -> None:
+     """Compute various staistics of a datasets and write them to 'stats' folder
+ 
+     Args:
+         data: dataset object
++        reconstruction_filename: reconstruction to read instead of reconstruction.json
+ 
+     """
+     start = timer()
+-    reconstructions = data.load_reconstruction()
++    reconstructions = data.load_reconstruction(reconstruction_filename)
+     tracks_manager = data.load_tracks_manager()
+ 
+     output_path = os.path.join(data.data_path, "stats")
+diff --git a/opensfm/commands/compute_statistics.py b/opensfm/commands/compute_statistics.py
+index 0117a93a..d81c98a7 100644
+--- a/opensfm/commands/compute_statistics.py
++++ b/opensfm/commands/compute_statistics.py
+@@ -12,7 +12,8 @@ class Command(command.CommandBase):
+     help = "Compute statistics and save them in the stats folder"
+ 
+     def run_impl(self, dataset: DataSet, args: argparse.Namespace) -> None:
+-        compute_statistics.run_dataset(dataset, args.diagram_max_points)
++        compute_statistics.run_dataset(
++            dataset, args.diagram_max_points, args.reconstruction)
+ 
+     def add_arguments_impl(self, parser: argparse.ArgumentParser) -> None:
+         parser.add_argument(
+@@ -21,3 +22,8 @@ class Command(command.CommandBase):
+             type=int,
+             help="Cap the number of points (by index-based decimation) for computing heatmap / topview diagrams. Default: %(default)s (use all available points)",
+         )
++        parser.add_argument(
++            "--reconstruction",
++            default=None,
++            help="Name of the reconstruction file to use. Default: reconstruction.json",
++        )
 diff --git a/opensfm/io.py b/opensfm/io.py
 index b9d04fdf..1689e535 100644
 --- a/opensfm/io.py

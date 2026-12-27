@@ -16,6 +16,7 @@ from opendm import multispectral
 from opendm import thermal
 from opendm import nvm
 from opendm.photo import find_largest_photo
+from opendm.concurrency import run_in_background
 
 from opensfm.undistort import add_image_format_extension
 
@@ -56,16 +57,6 @@ class ODMOpenSfMStage(types.ODM_Stage):
             cleanup_disk_space()
             return
 
-        # Stats are computed in the local CRS (before geoprojection)
-        if not args.skip_report:
-
-            # TODO: this will fail to compute proper statistics if
-            # the pipeline is run with --skip-report and is subsequently
-            # rerun without --skip-report a --rerun-* parameter (due to the reconstruction.json file)
-            # being replaced below. It's an isolated use case.
-
-            octx.export_stats(self.rerun())
-        
         self.update_progress(75)
 
         # We now switch to a geographic CRS
@@ -78,6 +69,13 @@ class ODMOpenSfMStage(types.ODM_Stage):
             log.ODM_WARNING("Will skip exporting %s" % tree.opensfm_geocoords_reconstruction)
         
         self.update_progress(80)
+
+        def export_stats():
+            # Stats are computed in the local CRS (before geoprojection)
+            local_reconstruction = None
+            if io.file_exists(tree.opensfm_topocentric_reconstruction):
+                local_reconstruction = tree.opensfm_topocentric_reconstruction
+            octx.export_stats(self.rerun(), local_reconstruction)
 
         updated_config_flag_file = octx.path('updated_config.txt')
 
@@ -146,6 +144,10 @@ class ODMOpenSfMStage(types.ODM_Stage):
         
         image_list_override = None
 
+        # Undistorting multiple bands temporarily replaces files the stats are made from
+        if reconstruction.multi_camera and not args.skip_report:
+            export_stats()
+
         if reconstruction.multi_camera:
             
             # Undistort only secondary bands
@@ -178,7 +180,11 @@ class ODMOpenSfMStage(types.ODM_Stage):
 
             undistort_pipeline.append(align_to_primary_band)
 
-        octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
+        if reconstruction.multi_camera or args.skip_report:
+            octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
+        else:
+            with run_in_background(export_stats):
+                octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
 
         self.update_progress(95)
 

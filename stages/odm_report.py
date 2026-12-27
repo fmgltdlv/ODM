@@ -10,7 +10,7 @@ from opendm import types
 from opendm.shots import get_geojson_shots_from_opensfm
 from opendm.osfm import OSFMContext
 from opendm import gsd
-from opendm.point_cloud import export_info_json
+from opendm.point_cloud import export_info_json, rasterize_max
 from opendm.cropper import Cropper
 from opendm.orthophoto import get_orthophoto_vars, get_max_memory, generate_png
 from opendm.tiles.tiler import generate_colored_hillshade
@@ -164,15 +164,25 @@ class ODMReport(types.ODM_Stage):
                 if not odm_stats['point_cloud_statistics']['dense']:
                     radius *= 10
 
-                system.run("pdal translate -i \"{}\" "
-                            "-o \"{}\" "
-                            "--writer gdal "
-                            "--writers.gdal.resolution={} "
-                            "--writers.gdal.data_type=uint8_t "
-                            "--writers.gdal.dimension={} "
-                            "--writers.gdal.output_type=max "
-                            "--writers.gdal.radius={} ".format(point_cloud_file, diagram_tiff, 
-                                                                    resolution, views_dimension, radius))
+                # Much faster than PDAL for dense clouds, where the radius only reaches adjacent cells
+                has_overlap = False
+                if odm_stats['point_cloud_statistics']['dense']:
+                    try:
+                        rasterize_max(point_cloud_file, diagram_tiff, resolution, views_dimension, reconstruction.get_proj_srs())
+                        has_overlap = True
+                    except Exception as e:
+                        log.ODM_WARNING("Cannot rasterize overlap diagram (%s), will use PDAL" % str(e))
+
+                if not has_overlap:
+                    system.run("pdal translate -i \"{}\" "
+                                "-o \"{}\" "
+                                "--writer gdal "
+                                "--writers.gdal.resolution={} "
+                                "--writers.gdal.data_type=uint8_t "
+                                "--writers.gdal.dimension={} "
+                                "--writers.gdal.output_type=max "
+                                "--writers.gdal.radius={} ".format(point_cloud_file, diagram_tiff, 
+                                                                        resolution, views_dimension, radius))
                 report_assets = os.path.abspath(os.path.join(os.path.dirname(__file__), "../opendm/report"))
                 overlap_color_map = os.path.join(report_assets, "overlap_color_map.txt")
 
