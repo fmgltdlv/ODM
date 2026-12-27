@@ -112,10 +112,20 @@ class ODMOpenMVSStage(types.ODM_Stage):
             with open(densify_ini_file, 'w+') as f:
                 f.write("Optimize = 7\nMin Views Filter = 1\n")
 
+            # Written once fusion is done, before the points are filtered
+            scene_dense_ply = os.path.join(tree.openmvs, 'scene_dense.ply')
+            if os.path.exists(scene_dense_ply):
+                os.remove(scene_dense_ply)
+
             def run_densify():
+                # Filter in the same run, unless the scene is tiled (tiles are filtered one by one)
+                filter_config = []
+                if args.pc_filter > 0 and not pc_tile:
+                    filter_config.append("--filter-fused-point-cloud %s" % filter_point_th)
+
                 system.run('"%s" "%s" %s' % (context.omvs_densify_path, 
                                         openmvs_scene_file,
-                                        ' '.join(config + gpu_config + extra_config)))
+                                        ' '.join(config + gpu_config + extra_config + filter_config)))
             
             try:
                 run_densify()
@@ -126,6 +136,10 @@ class ODMOpenMVSStage(types.ODM_Stage):
                     log.ODM_WARNING("OpenMVS failed with GPU, is your graphics card driver up to date? Falling back to CPU.")
                     gpu_config = ["--cuda-device -2"]
                     run_densify()
+                elif (e.errorCode == 137 or e.errorCode == 143 or e.errorCode == 3221226505) and os.path.exists(scene_dense_ply):
+                    log.ODM_WARNING("OpenMVS filtering ran out of memory, visibility checks will be skipped.")
+                    if os.path.exists(tree.openmvs_model):
+                        os.remove(tree.openmvs_model)
                 elif (e.errorCode == 137 or e.errorCode == 143 or e.errorCode == 3221226505) and not pc_tile:
                     log.ODM_WARNING("OpenMVS ran out of memory, we're going to turn on tiling to see if we can process this.")
                     pc_tile = True
@@ -136,7 +150,6 @@ class ODMOpenMVSStage(types.ODM_Stage):
 
             self.update_progress(85)
             files_to_remove = []
-            scene_dense = os.path.join(tree.openmvs, 'scene_dense.mvs')
 
             if pc_tile:
                 log.ODM_INFO("Computing sub-scenes")
@@ -222,42 +235,18 @@ class ODMOpenMVSStage(types.ODM_Stage):
                     # Merge
                     fast_merge_ply(scene_ply_files, tree.openmvs_model)
             else:
-                def skip_filtering():
-                    # Just rename
-                    scene_dense_ply = os.path.join(tree.openmvs, 'scene_dense.ply')
+                # Points are already filtered, unless filtering is disabled or ran out of memory
+                if not os.path.exists(tree.openmvs_model):
                     if not os.path.exists(scene_dense_ply):
                         raise system.ExitException("Dense reconstruction failed. This could be due to poor georeferencing or insufficient image overlap.")
 
                     log.ODM_INFO("Skipped filtering, %s --> %s" % (scene_dense_ply, tree.openmvs_model))
                     os.rename(scene_dense_ply, tree.openmvs_model)
 
-                # Filter all at once
-                if args.pc_filter > 0:
-                    if os.path.exists(scene_dense):
-                        config = [
-                            "--filter-point-cloud %s" % filter_point_th,
-                            '-i "%s"' % scene_dense,
-                            "-v 0"
-                        ]
-                        try:
-                            system.run('"%s" %s' % (context.omvs_densify_path, ' '.join(config + gpu_config + extra_config)))
-                        except system.SubprocessException as e:
-                            if e.errorCode == 137 or e.errorCode == 143 or e.errorCode == 3221226505:
-                                log.ODM_WARNING("OpenMVS filtering ran out of memory, visibility checks will be skipped.")
-                                skip_filtering()
-                            else:
-                                raise e
-                    else:
-                        raise system.ExitException("Cannot find scene_dense.mvs, dense reconstruction probably failed. Exiting...")
-                else:
-                    skip_filtering()
-
             self.update_progress(95)
 
             if args.optimize_disk_space:
-                files = [scene_dense,
-                         os.path.join(tree.openmvs, 'scene_dense.ply'),
-                         os.path.join(tree.openmvs, 'scene_dense_dense_filtered.mvs'),
+                files = [scene_dense_ply,
                          octx.path("undistorted", "tracks.csv"),
                          octx.path("undistorted", "reconstruction.json")
                         ] + files_to_remove
