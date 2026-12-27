@@ -12,6 +12,7 @@ ExternalProject_Add(${_proj_name}
   GIT_TAG           c1467cbfa0844bff99525d79232b790e04d2b939
   #--Update/Patch step----------
   UPDATE_COMMAND    ""
+  PATCH_COMMAND     ${CMAKE_COMMAND} -P ${SB_ROOT_DIR}/cmake/apply-patch.cmake ${SB_ROOT_DIR}/cmake/fpcfilter.patch
   #--Configure step-------------
   SOURCE_DIR        ${SB_SOURCE_DIR}/${_proj_name}
   CMAKE_ARGS

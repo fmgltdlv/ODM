@@ -1,5 +1,5 @@
 diff --git a/apps/DensifyPointCloud/DensifyPointCloud.cpp b/apps/DensifyPointCloud/DensifyPointCloud.cpp
-index 50809b9..6054e7b 100644
+index 50809b9..0bd281c 100644
 --- a/apps/DensifyPointCloud/DensifyPointCloud.cpp
 +++ b/apps/DensifyPointCloud/DensifyPointCloud.cpp
 @@ -73,6 +73,7 @@ unsigned nNormalizeCoordinates;
@@ -26,15 +26,20 @@ index 50809b9..6054e7b 100644
  		scene.pointcloud.Save(baseFileName+_T(".ply"));
  		return EXIT_SUCCESS;
  	}
-@@ -535,6 +536,12 @@ int main(int argc, LPCTSTR* argv)
+@@ -535,6 +536,17 @@ int main(int argc, LPCTSTR* argv)
  	// save the final point-cloud
  	const String baseFileName(MAKE_PATH_SAFE(Util::getFileFullName(OPT::strOutputFileName)));
  	scene.pointcloud.Save(baseFileName+_T(".ply"), (ARCHIVE_TYPE)OPT::nArchiveType == ARCHIVE_MVS);
 +	if (OPT::thFilterFusedPointCloud < 0) {
 +		// same result as saving the scene and running again with filter-point-cloud
 +		scene.PointCloudFilter(OPT::thFilterFusedPointCloud);
-+		scene.pointcloud.Save(baseFileName+_T("_dense_filtered.ply"));
-+		return EXIT_SUCCESS;
++		if (!scene.pointcloud.Save(baseFileName+_T("_dense_filtered.ply")))
++			return EXIT_FAILURE;
++		// everything is saved: let the system reclaim the memory at once,
++		// as releasing the views of millions of points one by one takes long
++		application.Finalize();
++		fflush(NULL);
++		std::_Exit(EXIT_SUCCESS);
 +	}
  	#if TD_VERBOSE != TD_VERBOSE_OFF
  	if (VERBOSITY_LEVEL > 2)
@@ -59,6 +64,19 @@ index 2750f37..a2a3562 100644
  		scene.mesh.Clean(fDecimate, 0.f, OPT::bRemoveSpikes, OPT::nCloseHoles, 0u, 0.f, false); // extra cleaning trying to close more holes
  		scene.mesh.Clean(1.f, 0.f, false, 0u, 0u, 0.f, true); // extra cleaning to remove non-manifold problems created by closing holes
  		scene.obb = initialOBB;
+diff --git a/libs/IO/PLY.h b/libs/IO/PLY.h
+index 6554b32..9ec890d 100644
+--- a/libs/IO/PLY.h
++++ b/libs/IO/PLY.h
+@@ -199,6 +199,8 @@ public:
+ 	void element_layout(const char*, int, int, PlyProperty*);
+ 
+ 	bool header_complete();
++	// append already formatted elements, right after the header is written
++	bool write_raw(const void* data, size_t size) { return ostream->write(data, size) == size; }
+ 	void put_element_setup(const char*);
+ 	void put_element(const void*);
+ 	void put_other_elements();
 diff --git a/libs/MVS/DepthMap.cpp b/libs/MVS/DepthMap.cpp
 index ff297e2..e20f2ec 100644
 --- a/libs/MVS/DepthMap.cpp
@@ -369,8 +387,54 @@ index 4358a1c..b514aad 100644
  
  	void EnsureEdgeSize(float minEdge=-0.5f, float maxEdge=-4.f, float collapseRatio=0.2, float degenerate_angle_deg=150, int mode=1, int max_iters=50);
  
+diff --git a/libs/MVS/PointCloud.cpp b/libs/MVS/PointCloud.cpp
+index e824eae..69cfe90 100644
+--- a/libs/MVS/PointCloud.cpp
++++ b/libs/MVS/PointCloud.cpp
+@@ -650,6 +650,41 @@ bool PointCloud::SavePLY(const String& fileName, bool bViews, bool bLegacyTypes,
+ 	if (!ply.header_complete())
+ 		return false;
+ 
++	if (bBinary) {
++		// export the array of 3D points, formatting them in blocks;
++		// writes the same bytes as adding the elements one by one, but much faster
++		const bool bHasColors(!colors.empty()), bHasNormals(!normals.empty());
++		const size_t stride(sizeof(float)*3 + (bHasColors?3:0) + (bHasNormals?sizeof(float)*3:0) + 1);
++		const size_t nBlock(1024*1024);
++		std::vector<uint8_t> buffer(MINF((size_t)points.size(), nBlock)*stride);
++		for (size_t start=0; start<(size_t)points.size(); start+=nBlock) {
++			const int64_t count((int64_t)MINF(nBlock, (size_t)points.size()-start));
++			#ifdef _USE_OPENMP
++			#pragma omp parallel for
++			#endif
++			for (int64_t b=0; b<count; ++b) {
++				const IDX i((IDX)(start+(size_t)b));
++				uint8_t* pData = buffer.data()+(size_t)b*stride;
++				const Point& X = points[i];
++				const float p[3] = {X.x, X.y, X.z};
++				memcpy(pData, p, sizeof(p)); pData += sizeof(p);
++				if (bHasColors) {
++					const Color& c = colors[i];
++					*pData++ = c.r; *pData++ = c.g; *pData++ = c.b;
++				}
++				if (bHasNormals) {
++					const Normal& N = normals[i];
++					const float n[3] = {N.x, N.y, N.z};
++					memcpy(pData, n, sizeof(n)); pData += sizeof(n);
++				}
++				*pData = pointViews.empty() ? uint8_t(0) : (uint8_t)pointViews[i].size();
++			}
++			if (!ply.write_raw(buffer.data(), (size_t)count*stride))
++				return false;
++		}
++		return true;
++	}
++
+ 	// export the array of 3D points
+ 	BasicPLY::Vertex vertex;
+ 	FOREACH(i, points) {
 diff --git a/libs/MVS/SceneDensify.cpp b/libs/MVS/SceneDensify.cpp
-index 4e4bcb4..7c492ae 100644
+index 4e4bcb4..f28ccbe 100644
 --- a/libs/MVS/SceneDensify.cpp
 +++ b/libs/MVS/SceneDensify.cpp
 @@ -620,6 +620,11 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
@@ -394,3 +458,106 @@ index 4e4bcb4..7c492ae 100644
  			}
  			ASSERT(estimators.size() == threads.size()+1);
  			FOREACH(i, threads)
+@@ -2496,19 +2503,12 @@ void Scene::PointCloudFilter(int thRemove)
+ 		PointCloud::Index idxPoint;
+ 		Real distance;
+ 		int weight;
+-		#ifdef DENSE_USE_OPENMP
+-		uint8_t pcs[sizeof(CriticalSection)];
+-		#endif
+ 
+ 		Collector(const Cone::RAY& ray, Real angle, const PointCloud& _pointcloud, IntArr& _visibility)
+-			: cone(ray, angle), coneIntersect(cone), pointcloud(_pointcloud), visibility(_visibility)
+-		#ifdef DENSE_USE_OPENMP
+-		{ new(pcs) CriticalSection; }
+-		~Collector() { reinterpret_cast<CriticalSection*>(pcs)->~CriticalSection(); }
+-		inline CriticalSection& GetCS() { return *reinterpret_cast<CriticalSection*>(pcs); }
+-		#else
+-		{}
+-		#endif
++			: cone(ray, angle), coneIntersect(cone), pointcloud(_pointcloud), visibility(_visibility) {}
++		// the intersection helper refers to the cone stored in the same object
++		Collector(const Collector&) = delete;
++		Collector& operator=(const Collector&) = delete;
+ 		inline void Init(PointCloud::Index _idxPoint, const PointCloud::Point& X, int _weight) {
+ 			const Real thMaxDepth(1.02f);
+ 			idxPoint =_idxPoint;
+@@ -2527,50 +2527,61 @@ void Scene::PointCloudFilter(int thRemove)
+ 			FOREACHRAWPTR(pIdx, idices, size) {
+ 				const PointCloud::Index idx(*pIdx);
+ 				if (coneIntersect.Classify(pointcloud.points[idx], dist) == VISIBLE && !IsDepthSimilar(distance, dist, thSimilar)) {
+-					if (dist > distance)
+-						visibility[idx] += pointcloud.pointViews[idx].size();
+-					else
+-						visibility[idx] -= weight;
++					// the same point can be reached by several threads at once
++					const int delta(dist > distance ? (int)pointcloud.pointViews[idx].size() : -weight);
++					int& value = visibility[idx];
++					#ifdef DENSE_USE_OPENMP
++					#pragma omp atomic
++					#endif
++					value += delta;
+ 				}
+ 			}
+ 		}
+ 	};
+-	typedef CLISTDEF2(Collector) Collectors;
++	typedef std::vector<std::unique_ptr<Collector>> Collectors;
+ 
+ 	// create octree to speed-up search
+ 	Octree octree(pointcloud.points, [](Octree::IDX_TYPE size, Octree::Type /*radius*/) {
+ 		return size > 128;
+ 	});
+ 	IntArr visibility(pointcloud.GetSize()); visibility.Memset(0);
+-	Collectors collectors; collectors.reserve(images.size());
+-	FOREACH(idxView, images) {
+-		const Image& image = images[idxView];
+-		const Ray3f ray(Cast<float>(image.camera.C), Cast<float>(image.camera.Direction()));
+-		const float angle(float(image.ComputeFOV(0)/image.width));
+-		collectors.emplace_back(ray, angle, pointcloud, visibility);
+-	}
++	const auto CreateCollectors = [&](Collectors& collectors) {
++		collectors.reserve(images.size());
++		for (const Image& image: images) {
++			const Ray3f ray(Cast<float>(image.camera.C), Cast<float>(image.camera.Direction()));
++			const float angle(float(image.ComputeFOV(0)/image.width));
++			collectors.emplace_back(new Collector(ray, angle, pointcloud, visibility));
++		}
++	};
+ 
+ 	// run all camera-point visibility intersections
+ 	Util::Progress progress(_T("Point visibility checks"), pointcloud.GetSize());
+ 	#ifdef DENSE_USE_OPENMP
+-	#pragma omp parallel for //schedule(dynamic)
++	#pragma omp parallel
++	{
++	// every thread uses its own collectors, so they never wait for each other
++	Collectors collectors;
++	CreateCollectors(collectors);
++	#pragma omp for schedule(dynamic, 4096)
+ 	for (int64_t i=0; i<(int64_t)pointcloud.GetSize(); ++i) {
+ 		const PointCloud::Index idxPoint((PointCloud::Index)i);
+ 	#else
++	Collectors collectors;
++	CreateCollectors(collectors);
+ 	FOREACH(idxPoint, pointcloud.points) {
+ 	#endif
+ 		const PointCloud::Point& X = pointcloud.points[idxPoint];
+ 		const PointCloud::ViewArr& views = pointcloud.pointViews[idxPoint];
+ 		for (PointCloud::View idxView: views) {
+-			Collector& collector = collectors[idxView];
+-			#ifdef DENSE_USE_OPENMP
+-			Lock l(collector.GetCS());
+-			#endif
++			Collector& collector = *collectors[idxView];
+ 			collector.Init(idxPoint, X, (int)views.size());
+ 			octree.Collect(collector, collector);
+ 		}
+ 		++progress;
+ 	}
++	#ifdef DENSE_USE_OPENMP
++	}
++	#endif
+ 	progress.close();
+ 
+ 	#if TD_VERBOSE != TD_VERBOSE_OFF
