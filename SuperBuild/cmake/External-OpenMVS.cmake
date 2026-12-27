@@ -57,6 +57,7 @@ ExternalProject_Add(${_proj_name}
   DOWNLOAD_DIR      ${SB_DOWNLOAD_DIR}
   GIT_REPOSITORY    https://github.com/OpenDroneMap/openMVS
   GIT_TAG           v2.4.0-odm.2
+  PATCH_COMMAND     ${CMAKE_COMMAND} -P ${SB_ROOT_DIR}/cmake/apply-patch.cmake ${SB_ROOT_DIR}/cmake/openmvs.patch
   #--Update/Patch step----------
   UPDATE_COMMAND    ""
   #--Configure step-------------

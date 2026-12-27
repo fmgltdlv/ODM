@@ -87,6 +87,7 @@ rerun_stages = {
     'sfm_algorithm': 'opensfm',
     'sfm_no_partial': 'opensfm',
     'skip_3dmodel': 'odm_meshing',
+    'skip_pointcloud_export': 'odm_georeferencing',
     'skip_band_alignment': 'opensfm',
     'skip_orthophoto': 'odm_orthophoto',
     'skip_report': 'odm_report',
@@ -360,6 +361,13 @@ def config(argv=None, parser=None):
                     nargs=0,
                     default=False,
                     help='Use a full 3D mesh to compute the orthophoto instead of a 2.5D mesh. This option is a bit faster and provides similar results in planar areas. Default: %(default)s')
+
+    parser.add_argument('--skip-pointcloud-export',
+                    action=StoreTrue,
+                    nargs=0,
+                    default=False,
+                    help='Do not export the full georeferenced point cloud, which saves time if you only need an orthophoto. '
+                         'Ignored when another option needs the point cloud (DSM, DTM, 3D tiles, point cloud exports or processing, alignment, split-merge). Default: %(default)s')
 
     parser.add_argument('--skip-3dmodel',
                     action=StoreTrue,

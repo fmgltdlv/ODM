@@ -1,0 +1,136 @@
+diff --git a/libs/MVS/DepthMap.cpp b/libs/MVS/DepthMap.cpp
+index ff297e2..c6e1f8d 100644
+--- a/libs/MVS/DepthMap.cpp
++++ b/libs/MVS/DepthMap.cpp
+@@ -32,6 +32,12 @@
+ #include "Common.h"
+ #include "DepthMap.h"
+ #include "Mesh.h"
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#ifdef _MSC_VER
++#include <intrin.h>
++#endif
++#endif
+ #include "../Common/AutoEstimator.h"
+ // CGAL: depth-map initialization
+ #include <CGAL/Simple_cartesian.h>
+@@ -498,6 +504,93 @@ bool DepthEstimator::FillPixelPatch()
+ 	return true;
+ }
+ 
++#if DENSE_NCC == DENSE_NCC_WEIGHTED && (defined(__x86_64__) || defined(_M_X64))
++#define DEPTHMAP_USE_AVX2
++#ifdef __GNUC__
++#define DEPTHMAP_AVX2_TARGET __attribute__((target("avx2")))
++static bool CpuHasAVX2() { return __builtin_cpu_supports("avx2"); }
++#else
++#define DEPTHMAP_AVX2_TARGET
++static bool CpuHasAVX2() {
++	int info[4];
++	__cpuidex(info, 1, 0);
++	// OSXSAVE and AVX, and the OS saves the YMM registers
++	if ((info[2] & (1<<27)) == 0 || (info[2] & (1<<28)) == 0 || (_xgetbv(0) & 6) != 6)
++		return false;
++	__cpuidex(info, 7, 0);
++	return (info[1] & (1<<5)) != 0;
++}
++#endif
++static const bool bDepthMapAVX2(CpuHasAVX2());
++
++DEPTHMAP_AVX2_TARGET static inline float SumLanes(__m256 v) {
++	__m128 s(_mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
++	s = _mm_add_ps(s, _mm_movehl_ps(s, s));
++	return _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)));
++}
++
++// Same work as the scalar patch loop: project each patch texel into the target
++// image, sample it bilinearly and accumulate the weighted NCC sums, eight texels
++// at a time. Returns false if any texel falls outside the image.
++// H is the homography already scaled by the sampling step; weights holds
++// interleaved (weight, tempWeight) pairs.
++template <int nTexels, int nSide>
++DEPTHMAP_AVX2_TARGET static bool ScorePatchAVX2(const float* H, const float* base,
++	const float* img, int stride, int width, int height,
++	const float* weights, float& sum, float& sumSq, float& num)
++{
++	enum { nPadded = (nTexels+7)/8*8 };
++	// lane -> column, row, weight and temp weight; padding lanes repeat the first
++	// texel with zero weight, so they pass the bounds test and add nothing
++	float col[nPadded], row[nPadded], w[nPadded], tw[nPadded];
++	for (int n=0; n<nPadded; ++n) {
++		const bool used(n < nTexels);
++		col[n] = used ? float(n%nSide) : 0.f;
++		row[n] = used ? float(n/nSide) : 0.f;
++		w[n] = used ? weights[2*n] : 0.f;
++		tw[n] = used ? weights[2*n+1] : 0.f;
++	}
++	const __m256 one(_mm256_set1_ps(1.f));
++	const __m256 maxX(_mm256_set1_ps(float(width-2))), maxY(_mm256_set1_ps(float(height-2)));
++	const __m256i vStride(_mm256_set1_epi32(stride));
++	__m256 vSum(_mm256_setzero_ps()), vSumSq(_mm256_setzero_ps()), vNum(_mm256_setzero_ps());
++	for (int n=0; n<nPadded; n+=8) {
++		const __m256 c(_mm256_loadu_ps(col+n)), r(_mm256_loadu_ps(row+n));
++		#define DEPTHMAP_COORD(k) _mm256_add_ps(_mm256_set1_ps(base[k]), _mm256_add_ps( \
++			_mm256_mul_ps(c, _mm256_set1_ps(H[3*(k)])), _mm256_mul_ps(r, _mm256_set1_ps(H[3*(k)+1]))))
++		const __m256 Z(DEPTHMAP_COORD(2));
++		const __m256 u(_mm256_div_ps(DEPTHMAP_COORD(0), Z));
++		const __m256 v(_mm256_div_ps(DEPTHMAP_COORD(1), Z));
++		#undef DEPTHMAP_COORD
++		// ordered comparisons are false for NaN, which counts as outside
++		const __m256 inside(_mm256_and_ps(
++			_mm256_and_ps(_mm256_cmp_ps(u, one, _CMP_GE_OQ), _mm256_cmp_ps(u, maxX, _CMP_LE_OQ)),
++			_mm256_and_ps(_mm256_cmp_ps(v, one, _CMP_GE_OQ), _mm256_cmp_ps(v, maxY, _CMP_LE_OQ))));
++		if (_mm256_movemask_ps(inside) != 0xFF)
++			return false;
++		const __m256i lx(_mm256_cvttps_epi32(u)), ly(_mm256_cvttps_epi32(v));
++		const __m256 x(_mm256_sub_ps(u, _mm256_cvtepi32_ps(lx))), x1(_mm256_sub_ps(one, x));
++		const __m256 y(_mm256_sub_ps(v, _mm256_cvtepi32_ps(ly))), y1(_mm256_sub_ps(one, y));
++		const __m256i idx(_mm256_add_epi32(_mm256_mullo_epi32(ly, vStride), lx));
++		const __m256 p00(_mm256_i32gather_ps(img, idx, 4));
++		const __m256 p01(_mm256_i32gather_ps(img+1, idx, 4));
++		const __m256 p10(_mm256_i32gather_ps(img+stride, idx, 4));
++		const __m256 p11(_mm256_i32gather_ps(img+stride+1, idx, 4));
++		const __m256 s(_mm256_add_ps(
++			_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(p00, x1), _mm256_mul_ps(p01, x)), y1),
++			_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(p10, x1), _mm256_mul_ps(p11, x)), y)));
++		const __m256 sw(_mm256_mul_ps(s, _mm256_loadu_ps(w+n)));
++		vSum = _mm256_add_ps(vSum, sw);
++		vSumSq = _mm256_add_ps(vSumSq, _mm256_mul_ps(s, sw));
++		vNum = _mm256_add_ps(vNum, _mm256_mul_ps(s, _mm256_loadu_ps(tw+n)));
++	}
++	sum = SumLanes(vSum);
++	sumSq = SumLanes(vSumSq);
++	num = SumLanes(vNum);
++	return true;
++}
++#endif
++
+ // compute pixel's NCC score in the given target image
+ float DepthEstimator::ScorePixelImage(const DepthData::ViewData& image1, Depth depth, const Normal& normal)
+ {
+@@ -515,6 +608,16 @@ float DepthEstimator::ScorePixelImage(const DepthData::ViewData& image1, Depth d
+ 	#if DENSE_NCC == DENSE_NCC_WEIGHTED
+ 	const Weight& w = weightMap0[x0.y*image0.image.width()+x0.x];
+ 	#endif
++	#ifdef DEPTHMAP_USE_AVX2
++	if (bDepthMapAVX2) {
++		if (!ScorePatchAVX2<nTexels, (nSizeHalfWindow*2)/nSizeStep+1>(H.val, baseX.ptr(),
++			image1.image.ptr<float>(), int(image1.image.step1()), image1.image.width(), image1.image.height(),
++			&w.weights[0].weight, sum, sumSq, num))
++			return thRobust;
++		n = nTexels;
++	} else
++	#endif
++	{
+ 	for (int i=-nSizeHalfWindow; i<=nSizeHalfWindow; i+=nSizeStep) {
+ 		for (int j=-nSizeHalfWindow; j<=nSizeHalfWindow; j+=nSizeStep) {
+ 			const Point2f pt(X);
+@@ -539,6 +642,7 @@ float DepthEstimator::ScorePixelImage(const DepthData::ViewData& image1, Depth d
+ 		baseX.x += H[1]; baseX.y += H[4]; baseX.z += H[7];
+ 		X = baseX;
+ 	}
++	}
+ 	ASSERT(n == nTexels);
+ 	// score similarity of the reference and target texture patches
+ 	#if DENSE_NCC == DENSE_NCC_FAST

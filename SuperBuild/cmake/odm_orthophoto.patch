@@ -1,0 +1,133 @@
+diff --git a/src/OdmOrthoPhoto.cpp b/src/OdmOrthoPhoto.cpp
+index 565d916..a230b9e 100644
+--- a/src/OdmOrthoPhoto.cpp
++++ b/src/OdmOrthoPhoto.cpp
+@@ -579,16 +579,13 @@ void OdmOrthoPhoto::createOrthoPhoto()
+             }
+ 
+             log_ << "Rendering " << material << " ... ";
+-            // Iterate over each face...
+-            for(Face &f : faces){
+-                // ... and draw it into the ortho photo.
+-                if (textureDepth == CV_8U){
+-                    drawTexturedTriangle<uint8_t>(texture, mesh, f);
+-                }else if (textureDepth == CV_16U){
+-                    drawTexturedTriangle<uint16_t>(texture, mesh, f);
+-                }else if (textureDepth == CV_32F){
+-                    drawTexturedTriangle<float>(texture, mesh, f);
+-                }
++            // ... and draw them into the ortho photo.
++            if (textureDepth == CV_8U){
++                drawFaces<uint8_t>(texture, mesh, faces);
++            }else if (textureDepth == CV_16U){
++                drawFaces<uint16_t>(texture, mesh, faces);
++            }else if (textureDepth == CV_32F){
++                drawFaces<float>(texture, mesh, faces);
+             }
+ 
+             log_ << "done\n";
+@@ -704,7 +701,47 @@ Eigen::Transform<double, 3, Eigen::Affine> OdmOrthoPhoto::getROITransform(double
+ }
+ 
+ template <typename T>
+-void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMesh &mesh, Face &face)
++void OdmOrthoPhoto::drawFaces(const cv::Mat &texture, const TextureMesh &mesh, const std::vector<Face> &faces)
++{
++    // Each strip is a separate set of rows, so no two threads touch the same
++    // pixel. Faces keep their original order within a strip, which keeps the
++    // output identical to drawing them one after another.
++    const int stripRows = 128;
++    const int numStrips = (height + stripRows - 1) / stripRows;
++    std::vector<std::vector<size_t> > strips(numStrips);
++
++    for (size_t i = 0; i < faces.size(); i++){
++        const Face &f = faces[i];
++        const PointXYZ &v1 = mesh.vertices[f.v1i];
++        const PointXYZ &v2 = mesh.vertices[f.v2i];
++        const PointXYZ &v3 = mesh.vertices[f.v3i];
++
++        if (isSliverPolygon(v1, v2, v3)){
++            log_ << "Warning: Sliver polygon found at (" << f.v1i << ", " << f.v2i << ", " << f.v3i << ")\n";
++            continue;
++        }
++
++        const double yMin = std::min(std::min(v1[1], v2[1]), v3[1]);
++        const double yMax = std::max(std::max(v1[1], v2[1]), v3[1]);
++        if (!(yMax >= 0 && yMin <= height)) continue;
++
++        const int first = std::max(static_cast<int>(std::floor(yMin)), 0) / stripRows;
++        const int last = std::min(static_cast<int>(std::ceil(yMax)), height - 1) / stripRows;
++        for (int strip = first; strip <= last; strip++) strips[strip].push_back(i);
++    }
++
++    #pragma omp parallel for schedule(dynamic)
++    for (int strip = 0; strip < numStrips; strip++){
++        const int rowBegin = strip * stripRows;
++        const int rowEnd = std::min(rowBegin + stripRows, height);
++        for (size_t i : strips[strip]){
++            drawTexturedTriangle<T>(texture, mesh, faces[i], rowBegin, rowEnd);
++        }
++    }
++}
++
++template <typename T>
++void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMesh &mesh, const Face &face, int rowBegin, int rowEnd)
+ {
+     PointXYZ v1 = mesh.vertices[face.v1i];
+     PointXYZ v2 = mesh.vertices[face.v2i];
+@@ -714,12 +751,6 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+     Tex2D v2t = mesh.uvs[face.t2i];
+     Tex2D v3t = mesh.uvs[face.t3i];
+ 
+-    if(isSliverPolygon(v1, v2, v3))
+-    {
+-        log_ << "Warning: Sliver polygon found at (" << face.v1i << ", " << face.v2i << ", " << face.v3i << ")\n";
+-        return;
+-    }
+-
+     // Barycentric coordinates of the currently rendered point.
+     double l1, l2, l3;
+ 
+@@ -842,9 +873,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+         ctmdr = (midC-topC)/(midR-topR);
+ 
+         // The first pixel row for the bottom part of the triangle.
+-        int rqStart = std::max(static_cast<int>(std::floor(topR+0.5)), 0);
++        int rqStart = std::max(static_cast<int>(std::floor(topR+0.5)), rowBegin);
+         // The last pixel row for the top part of the triangle.
+-        int rqEnd = std::min(static_cast<int>(std::floor(midR+0.5)), height);
++        int rqEnd = std::min(static_cast<int>(std::floor(midR+0.5)), rowEnd);
+ 
+         // Traverse along row from top to middle.
+         for(int rq = rqStart; rq < rqEnd; ++rq)
+@@ -895,9 +926,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+         double cmb = midC;
+ 
+         // The first pixel row for the bottom part of the triangle.
+-        int rqStart = std::max(static_cast<int>(std::floor(midR+0.5)), 0);
++        int rqStart = std::max(static_cast<int>(std::floor(midR+0.5)), rowBegin);
+         // The last pixel row for the bottom part of the triangle.
+-        int rqEnd = std::min(static_cast<int>(std::floor(botR+0.5)), height);
++        int rqEnd = std::min(static_cast<int>(std::floor(botR+0.5)), rowEnd);
+ 
+         // Traverse along row from middle to bottom.
+         for(int rq = rqStart; rq < rqEnd; ++rq)
+diff --git a/src/OdmOrthoPhoto.hpp b/src/OdmOrthoPhoto.hpp
+index 476e64f..ccdfe88 100644
+--- a/src/OdmOrthoPhoto.hpp
++++ b/src/OdmOrthoPhoto.hpp
+@@ -125,7 +125,13 @@ private:
+       *        Pixel center defined as middle of pixel for triangle rasterisation, and in lower left corner for texture look-up.
+       */
+     template <typename T>
+-    void drawTexturedTriangle(const cv::Mat &texture, const TextureMesh &mesh, Face &face);
++    void drawTexturedTriangle(const cv::Mat &texture, const TextureMesh &mesh, const Face &face, int rowBegin, int rowEnd);
++
++    /*!
++      * \brief Renders all faces of one material, one horizontal strip per thread.
++      */
++    template <typename T>
++    void drawFaces(const cv::Mat &texture, const TextureMesh &mesh, const std::vector<Face> &faces);
+ 
+     /*!
+       * \brief Sets the color of a pixel in the photo.

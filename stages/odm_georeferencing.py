@@ -113,8 +113,23 @@ class ODMGeoreferencingStage(types.ODM_Stage):
             else:
                 log.ODM_WARNING("GCPs could not be loaded for writing to %s" % gcp_export_file)
 
+        # Only skip the export when nothing later reads the point cloud
+        skip_export = args.skip_pointcloud_export and reconstruction.is_georeferenced() and not (
+            args.dsm or args.dtm or getattr(args, '3d_tiles') or args.pc_csv or args.pc_las or args.pc_ept
+            or args.pc_copc or args.pc_classify or args.pc_rectify or tree.odm_align_file is not None
+            or len(reconstruction.photos) > args.split
+            or os.path.basename(os.path.dirname(tree.root_path)) == 'submodels')
+
+        if args.skip_pointcloud_export and not skip_export:
+            log.ODM_WARNING("Ignoring --skip-pointcloud-export, the point cloud is needed by other options")
+
         if not io.file_exists(tree.odm_georeferencing_model_laz) or self.rerun():
-            cmd = f'pdal translate -i "{tree.filtered_point_cloud}" -o \"{tree.odm_georeferencing_model_laz}\"'
+            export_path = tree.odm_georeferencing_model_laz
+            if skip_export:
+                # A thinned temporary cloud is enough to work out the crop area
+                export_path = io.related_file_path(export_path, postfix="_bounds_source")
+
+            cmd = f'pdal translate -i "{tree.filtered_point_cloud}" -o \"{export_path}\"'
             stages = ["ferry"]
             params = [
                 '--filters.ferry.dimensions="views => UserData"'
@@ -167,7 +182,12 @@ class ODMGeoreferencingStage(types.ODM_Stage):
                     else:
                         log.ODM_WARNING("Cannot embed GCP info in point cloud, %s is too large" % gcp_geojson_zip_export_file)
 
-                system.run(cmd + ' ' + ' '.join(stages) + ' ' + ' '.join(params))
+                if skip_export:
+                    stages.insert(0, "decimation")
+                    params.append('--filters.decimation.step=10')
+
+                if not skip_export or args.crop > 0:
+                    system.run(cmd + ' ' + ' '.join(stages) + ' ' + ' '.join(params))
 
                 self.update_progress(50)
 
@@ -186,7 +206,11 @@ class ODMGeoreferencingStage(types.ODM_Stage):
                         decimation_step = min(decimation_step, 95)
 
                     try:
-                        cropper.create_bounds_gpkg(tree.odm_georeferencing_model_laz, args.crop,
+                        if skip_export:
+                            # already thinned by 10 above
+                            decimation_step = max(1, decimation_step // 10)
+
+                        cropper.create_bounds_gpkg(export_path, args.crop,
                                                     decimation_step=decimation_step)
                     except:
                         log.ODM_WARNING("Cannot calculate crop bounds! We will skip cropping")
@@ -270,7 +294,11 @@ class ODMGeoreferencingStage(types.ODM_Stage):
             elif io.file_exists(tree.odm_georeferencing_alignment_matrix):
                 os.unlink(tree.odm_georeferencing_alignment_matrix)
 
-            point_cloud.post_point_cloud_steps(args, tree, self.rerun())
+            if skip_export:
+                if os.path.isfile(export_path):
+                    os.remove(export_path)
+            else:
+                point_cloud.post_point_cloud_steps(args, tree, self.rerun())
         else:
             log.ODM_WARNING('Found a valid georeferenced model in: %s'
                             % tree.odm_georeferencing_model_laz)
