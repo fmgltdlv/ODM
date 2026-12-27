@@ -18,6 +18,8 @@ ExternalProject_Add(${_proj_name}
   CMAKE_ARGS
     -DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}
     -DCMAKE_INSTALL_PREFIX:PATH=${SB_INSTALL_DIR}
+    -DAPPLY_PATCH_SCRIPT:PATH=${SB_ROOT_DIR}/cmake/apply-patch.cmake
+    -DMAPMAP_PATCH:PATH=${SB_ROOT_DIR}/cmake/mapmap.patch
     ${CONDA_CMAKE_ARGS}
   #--Build step-----------------
   BINARY_DIR        ${_SB_BINARY_DIR}

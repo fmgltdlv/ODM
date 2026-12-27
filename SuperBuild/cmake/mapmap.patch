@@ -1,0 +1,13 @@
+diff --git a/mapmap/source/tree_sampler_instances/lock_free_tree_sampler.impl.h b/mapmap/source/tree_sampler_instances/lock_free_tree_sampler.impl.h
+index e252b07..2fb1448 100755
+--- a/mapmap/source/tree_sampler_instances/lock_free_tree_sampler.impl.h
++++ b/mapmap/source/tree_sampler_instances/lock_free_tree_sampler.impl.h
+@@ -319,7 +319,7 @@ select_random_roots(
+ 
+         /* gather all nodes of the chosen color */
+         std::vector<luint_t> feasible_roots;
+-        feasible_roots.reserve(m_qu.queue_capacity(root_c));
++        feasible_roots.reserve(root_c_size);
+ 
+         for(const luint_t n : this->m_component_lists[c])
+             if(coloring[n] == root_c)
