@@ -1,3 +1,36 @@
+diff --git a/fastoutlierfilter.hpp b/fastoutlierfilter.hpp
+index 36e1fb2..f144968 100644
+--- a/fastoutlierfilter.hpp
++++ b/fastoutlierfilter.hpp
+@@ -6,6 +6,8 @@
+ #include <vector>
+ #include <random>
+ 
++#include <omp.h>
++
+ #include "ply.hpp"
+ #include "vendor/nanoflann.hpp"
+ 
+@@ -53,7 +55,7 @@ namespace FPCFilter {
+     class FastOutlierFilter {
+ 
+         typedef nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<
+-            double, PointCloud, double>, PointCloud, -1, std::size_t> KDTree;
++            double, PointCloud, double>, PointCloud, 3, std::size_t> KDTree;
+ 
+         double multiplier;
+         int meanK;
+@@ -88,8 +90,8 @@ namespace FPCFilter {
+ 
+             auto start = std::chrono::steady_clock::now();
+ 
+-            tree = std::make_unique<KDTree>(3, pointCloud, nanoflann::KDTreeSingleIndexAdaptorParams(100));
+-            tree->buildIndex();
++            // The constructor already builds the index
++            tree = std::make_unique<KDTree>(3, pointCloud, nanoflann::KDTreeSingleIndexAdaptorParams(100, omp_get_max_threads()));
+ 
+             if (this->isVerbose) {
+                 const std::chrono::duration<double> diff = std::chrono::steady_clock::now() - start;
 diff --git a/ply.hpp b/ply.hpp
 index be82004..afb9da8 100644
 --- a/ply.hpp
@@ -176,3 +209,92 @@ index be82004..afb9da8 100644
  
  		}
  	};
+diff --git a/vendor/nanoflann.hpp b/vendor/nanoflann.hpp
+index b45cd56..1467968 100644
+--- a/vendor/nanoflann.hpp
++++ b/vendor/nanoflann.hpp
+@@ -53,8 +53,10 @@
+ #include <cmath>   // for abs()
+ #include <cstdlib> // for abs()
+ #include <functional>
++#include <future>
+ #include <istream>
+ #include <limits> // std::reference_wrapper
++#include <mutex>
+ #include <ostream>
+ #include <stdexcept>
+ #include <vector>
+@@ -565,10 +567,12 @@ struct metric_SO3 : public Metric {
+ 
+ /**  Parameters (see README.md) */
+ struct KDTreeSingleIndexAdaptorParams {
+-  KDTreeSingleIndexAdaptorParams(size_t _leaf_max_size = 10)
+-      : leaf_max_size(_leaf_max_size) {}
++  KDTreeSingleIndexAdaptorParams(size_t _leaf_max_size = 10,
++                                 size_t _n_thread_build = 1)
++      : leaf_max_size(_leaf_max_size), n_thread_build(_n_thread_build) {}
+ 
+   size_t leaf_max_size;
++  size_t n_thread_build; //!< Threads used to build the index
+ };
+ 
+ /** Search options for KDTreeSingleIndexAdaptor::findNeighbors() */
+@@ -837,6 +841,11 @@ public:
+    * number small of memory allocations.
+    */
+   PooledAllocator pool;
++  std::mutex pool_mutex; //!< The pool is shared by the threads building the tree
++
++  /** Subtrees with more points than this are built in their own thread
++   * (0: single thread). The resulting tree is always the same. */
++  size_t m_parallel_min_size = 0;
+ 
+   /** Returns number of points in dataset  */
+   Size size(const Derived &obj) const { return obj.m_size; }
+@@ -885,7 +894,11 @@ public:
+    */
+   NodePtr divideTree(Derived &obj, const Offset left, const Offset right,
+                      BoundingBox &bbox) {
+-    NodePtr node = obj.pool.template allocate<Node>(); // allocate memory
++    NodePtr node;
++    {
++      std::lock_guard<std::mutex> lock(obj.pool_mutex);
++      node = obj.pool.template allocate<Node>(); // allocate memory
++    }
+ 
+     /* If too few exemplars remain, then make this a leaf node. */
+     if ((right - left) <= static_cast<Offset>(obj.m_leaf_max_size)) {
+@@ -916,11 +929,20 @@ public:
+ 
+       BoundingBox left_bbox(bbox);
+       left_bbox[cutfeat].high = cutval;
+-      node->child1 = divideTree(obj, left, left + idx, left_bbox);
+-
+       BoundingBox right_bbox(bbox);
+       right_bbox[cutfeat].low = cutval;
+-      node->child2 = divideTree(obj, left + idx, right, right_bbox);
++
++      if (obj.m_parallel_min_size > 0 &&
++          static_cast<size_t>(right - left) > obj.m_parallel_min_size) {
++        std::future<NodePtr> child1 = std::async(std::launch::async, [&]() {
++          return divideTree(obj, left, left + idx, left_bbox);
++        });
++        node->child2 = divideTree(obj, left + idx, right, right_bbox);
++        node->child1 = child1.get();
++      } else {
++        node->child1 = divideTree(obj, left, left + idx, left_bbox);
++        node->child2 = divideTree(obj, left + idx, right, right_bbox);
++      }
+ 
+       node->node_type.sub.divlow = left_bbox[cutfeat].high;
+       node->node_type.sub.divhigh = right_bbox[cutfeat].low;
+@@ -1211,6 +1233,9 @@ public:
+     if (DIM > 0)
+       BaseClassRef::dim = DIM;
+     BaseClassRef::m_leaf_max_size = params.leaf_max_size;
++    if (params.n_thread_build > 1)
++      BaseClassRef::m_parallel_min_size = std::max<size_t>(
++          20000, dataset.kdtree_get_point_count() / (4 * params.n_thread_build));
+ 
+     buildIndex();
+   }
