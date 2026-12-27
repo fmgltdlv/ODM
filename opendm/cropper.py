@@ -47,10 +47,12 @@ class Cropper:
                 'geotiffOutput': double_quote(geotiff_path),
                 'options': ' '.join(map(lambda k: '-co {}={}'.format(k, gdal_options[k]), gdal_options)),
                 'warpOptions': ' '.join(warp_options),
-                'max_memory': get_max_memory()
+                'max_memory': get_max_memory(),
+                'threads': gdal_options.get('NUM_THREADS', 'ALL_CPUS')
             }
 
             run('gdalwarp -cutline {gpkg_path} '
+                '-multi -wo NUM_THREADS={threads} '
                 '-crop_to_cutline '
                 '{options} '
                 '{warpOptions} '

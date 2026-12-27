@@ -26,3 +26,52 @@ index 8128284..c4c1d31 100644
      SOURCE_DIR      ${CMAKE_SOURCE_DIR}/elibs/eigen
      CONFIGURE_COMMAND ""
      BUILD_COMMAND   ""
+diff --git a/libs/tex/material_lib.cpp b/libs/tex/material_lib.cpp
+index 569369c..163de4a 100644
+--- a/libs/tex/material_lib.cpp
++++ b/libs/tex/material_lib.cpp
+@@ -10,6 +10,8 @@
+ #include <fstream>
+ #include <cstring>
+ #include <cerrno>
++#include <cstdint>
++#include <exception>
+ 
+ #include <util/exception.h>
+ #include <util/file_system.h>
+@@ -45,14 +47,27 @@ MaterialLib::save_to_files(std::string const & prefix) const {
+     }
+     out.close();
+ 
+-    for (Material const & material : *this) {
+-        std::string filename = prefix + "_" + material.name + "_map_Kd";
+-        if (material.diffuse_map->get_type() == mve::IMAGE_TYPE_FLOAT){
+-            mve::image::save_tiff_float_file(std::dynamic_pointer_cast<mve::FloatImage>(material.diffuse_map), filename + ".tif");
+-        }else if (material.diffuse_map->get_type() == mve::IMAGE_TYPE_UINT16){
+-            mve::image::save_tiff_16_file(std::dynamic_pointer_cast<mve::RawImage>(material.diffuse_map), filename + ".tif");
+-        }else{
+-            mve::image::save_png_file(std::dynamic_pointer_cast<mve::ByteImage>(material.diffuse_map), filename + ".png");
++    /* Encoding the texture pages dominates saving, so write them in parallel.
++     * Exceptions must not leave an OpenMP region: keep one and rethrow it. */
++    std::exception_ptr error;
++    #pragma omp parallel for schedule(dynamic)
++    for (std::int64_t i = 0; i < static_cast<std::int64_t>(this->size()); ++i) {
++        try {
++            Material const & material = this->at(i);
++            std::string filename = prefix + "_" + material.name + "_map_Kd";
++            if (material.diffuse_map->get_type() == mve::IMAGE_TYPE_FLOAT){
++                mve::image::save_tiff_float_file(std::dynamic_pointer_cast<mve::FloatImage>(material.diffuse_map), filename + ".tif");
++            }else if (material.diffuse_map->get_type() == mve::IMAGE_TYPE_UINT16){
++                mve::image::save_tiff_16_file(std::dynamic_pointer_cast<mve::RawImage>(material.diffuse_map), filename + ".tif");
++            }else{
++                /* Level 1: still lossless, much faster than the default of 6. */
++                mve::image::save_png_file(std::dynamic_pointer_cast<mve::ByteImage>(material.diffuse_map), filename + ".png", 1);
++            }
++        } catch (...) {
++            #pragma omp critical
++            error = std::current_exception();
+         }
+     }
++    if (error)
++        std::rethrow_exception(error);
+ }

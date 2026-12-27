@@ -66,7 +66,7 @@ def rectify(lasFile, reclassify_threshold=5, min_area=750, min_points=500):
 error = None
 
 def create_dem(input_point_cloud, dem_type, output_type='max', radiuses=['0.56'], gapfill=True,
-                outdir='', resolution=0.1, max_workers=1, max_tile_size=4096,
+                outdir='', resolution=0.1, max_workers=1, max_tile_size=2048,
                 decimation=None, with_euclidean_map=False,
                 apply_smoothing=True, max_tiles=None):
     """ Create DEM from multiple radii, and optionally gapfill """
@@ -78,7 +78,8 @@ def create_dem(input_point_cloud, dem_type, output_type='max', radiuses=['0.56']
         'outputType': output_type,
         'radiuses': ",".join(map(str, radiuses)),
         'resolution': resolution,
-        'maxTiles': 0 if max_tiles is None else max_tiles,
+        # max_tiles is a sanity limit counted in 4096px tiles; scale it to the tile size in use
+        'maxTiles': 0 if max_tiles is None else max_tiles * math.ceil(4096 / max_tile_size) ** 2,
         'decimation': 1 if decimation is None else decimation,
         'classification': 2 if dem_type == 'dtm' else -1,
         'tileSize': max_tile_size
