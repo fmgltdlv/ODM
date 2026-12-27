@@ -1,3 +1,16 @@
+diff --git a/bin/opensfm_main.py b/bin/opensfm_main.py
+index b91abcf9..800dd7c4 100755
+--- a/bin/opensfm_main.py
++++ b/bin/opensfm_main.py
+@@ -24,7 +24,7 @@ def create_default_dataset_context(
+ 
+ def main() -> None:
+     commands.command_runner(
+-        commands.opensfm_commands,
++        commands.load_commands(sys.argv[1] if len(sys.argv) > 1 else None),
+         create_default_dataset_context,
+         dataset_choices=["opensfm"],
+     )
 diff --git a/opensfm/actions/compute_statistics.py b/opensfm/actions/compute_statistics.py
 index 16e6cce6..8f214955 100644
 --- a/opensfm/actions/compute_statistics.py
@@ -25,6 +38,146 @@ index 16e6cce6..8f214955 100644
      tracks_manager = data.load_tracks_manager()
  
      output_path = os.path.join(data.data_path, "stats")
+diff --git a/opensfm/commands/__init__.py b/opensfm/commands/__init__.py
+index dc201005..a172cb02 100644
+--- a/opensfm/commands/__init__.py
++++ b/opensfm/commands/__init__.py
+@@ -1,80 +1,64 @@
+ # pyre-strict
+ 
++from importlib import import_module
+ from types import ModuleType
+-from typing import List
++from typing import Any, List, Optional
+ 
+-from . import (
+-    align_submodels,
+-    bundle,
+-    compute_depthmaps,
+-    compute_statistics,
+-    convert_gcp,
+-    create_rig,
+-    create_submodels,
+-    create_tracks,
+-    crop_reconstruction,
+-    dense_clustering,
+-    dense_equalize,
+-    dense_merging,
+-    detect_features,
+-    export_bundler,
+-    export_colmap,
+-    export_geocoords,
+-    export_openmvs,
+-    export_ply,
+-    export_pmvs,
+-    export_report,
+-    export_visualsfm,
+-    extend_reconstruction,
+-    extract_geolocation,
+-    extract_metadata,
+-    fuse_depthmaps,
+-    match_features,
+-    mesh,
+-    reconstruct,
+-    reconstruct_from_prior,
+-    correct_rolling_shutter,
+-    undistort,
+-)
+ from .command_runner import command_runner
+ 
+ 
+-opensfm_commands: List[ModuleType] = [
+-    extract_geolocation,
+-    extract_metadata,
+-    detect_features,
+-    match_features,
+-    create_rig,
+-    create_tracks,
+-    convert_gcp,
+-    reconstruct,
+-    crop_reconstruction,
+-    reconstruct_from_prior,
+-    correct_rolling_shutter,
+-    bundle,
+-    mesh,
+-    undistort,
+-    dense_equalize,
+-    dense_clustering,
+-    compute_depthmaps,
+-    fuse_depthmaps,
+-    dense_merging,
+-    compute_statistics,
+-    export_ply,
+-    export_openmvs,
+-    export_visualsfm,
+-    export_pmvs,
+-    export_bundler,
+-    export_colmap,
+-    export_geocoords,
+-    export_report,
+-    extend_reconstruction,
+-    create_submodels,
+-    align_submodels,
++# Modules are only imported when needed, as importing all of them takes seconds
++command_names: List[str] = [
++    "extract_geolocation",
++    "extract_metadata",
++    "detect_features",
++    "match_features",
++    "create_rig",
++    "create_tracks",
++    "convert_gcp",
++    "reconstruct",
++    "crop_reconstruction",
++    "reconstruct_from_prior",
++    "correct_rolling_shutter",
++    "bundle",
++    "mesh",
++    "undistort",
++    "dense_equalize",
++    "dense_clustering",
++    "compute_depthmaps",
++    "fuse_depthmaps",
++    "dense_merging",
++    "compute_statistics",
++    "export_ply",
++    "export_openmvs",
++    "export_visualsfm",
++    "export_pmvs",
++    "export_bundler",
++    "export_colmap",
++    "export_geocoords",
++    "export_report",
++    "extend_reconstruction",
++    "create_submodels",
++    "align_submodels",
+ ]
+ 
+-try:
+-    from . import export_rerun
+-    opensfm_commands.append(export_rerun)
+-except ImportError:
+-    pass
++
++def load_commands(selected: Optional[str] = None) -> List[ModuleType]:
++    """Import the selected command, or all of them if it is not a known one."""
++    if selected in command_names:
++        return [import_module("." + selected, __name__)]
++
++    modules = [import_module("." + name, __name__) for name in command_names]
++    try:
++        modules.append(import_module(".export_rerun", __name__))
++    except ImportError:
++        pass
++    return modules
++
++
++def __getattr__(name: str) -> Any:
++    if name == "opensfm_commands":
++        return load_commands()
++    if name in command_names:
++        return import_module("." + name, __name__)
++    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/opensfm/commands/compute_statistics.py b/opensfm/commands/compute_statistics.py
 index 0117a93a..d81c98a7 100644
 --- a/opensfm/commands/compute_statistics.py
@@ -48,6 +201,24 @@ index 0117a93a..d81c98a7 100644
 +            default=None,
 +            help="Name of the reconstruction file to use. Default: reconstruction.json",
 +        )
+diff --git a/opensfm/context.py b/opensfm/context.py
+index e39c0282..691e6439 100644
+--- a/opensfm/context.py
++++ b/opensfm/context.py
+@@ -53,11 +53,12 @@ def parallel_map(
+     num_proc: int,
+     max_batch_size: int = 1,
+     backend: str = "threading",
++    opencv_threads: int = 0,
+ ) -> List[R]:
+     """Run function for all arguments using a joblib backend."""
+     # De-activate/Restore any inner OpenCV threading
+     threads_used = cv2.getNumThreads()
+-    cv2.setNumThreads(0)
++    cv2.setNumThreads(opencv_threads)
+ 
+     num_proc = min(num_proc, len(args))
+     if num_proc <= 1:
 diff --git a/opensfm/io.py b/opensfm/io.py
 index b9d04fdf..1689e535 100644
 --- a/opensfm/io.py
@@ -63,3 +234,21 @@ index b9d04fdf..1689e535 100644
          'driver': 'GTiff',
          'dtype': image.dtype,
          'interleave': 'pixel',
+diff --git a/opensfm/matching.py b/opensfm/matching.py
+index 7784574a..fd629301 100644
+--- a/opensfm/matching.py
++++ b/opensfm/matching.py
+@@ -168,8 +168,12 @@ def match_images_with_pairs(
+         matches = [match_unwrap_args(a) for a in args]
+     else:
+         logger.info("Computing pair matching with %d processes" % processes)
++        # cv2's FLANN keeps one search heap per thread, in a pool behind a lock. It
++        # drops heaps that sat out more than 2 * getNumThreads() searches, so with
++        # OpenCV threading off they get reallocated all the time while others wait.
+         matches = context.parallel_map(
+-            match_unwrap_args, args, processes, jobs_per_process)
++            match_unwrap_args, args, processes, jobs_per_process,
++            opencv_threads=4 * processes)
+     logger.info(
+         "Matched {} pairs {} in {} seconds ({} seconds/pair).".format(
+             len(pairs),
