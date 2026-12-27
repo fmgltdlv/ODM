@@ -1,0 +1,304 @@
+diff --git a/src/Simplify.h b/src/Simplify.h
+index 1049937..5c5062b 100644
+--- a/src/Simplify.h
++++ b/src/Simplify.h
+@@ -284,7 +284,7 @@ namespace Simplify
+ {
+ 	// Global Variables & Strctures
+     struct Triangle { int v[3];double err[4];int8_t deleted,dirty;vec3f n; };
+-    struct Vertex { vec3f p;int tstart,tcount;SymetricMatrix q;int8_t border;};
++    struct Vertex { vec3f p;int tstart,tcount;SymetricMatrix q;int8_t border = 0;}; // border is used before being computed
+ 	struct Ref { int tid,tvertex; };
+     std::vector<std::vector<Triangle> *> triangles;
+     std::vector<std::vector<Vertex> *> vertices;
+diff --git a/src/main.cpp b/src/main.cpp
+index 85f1a83..ebb8fa0 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -468,8 +468,18 @@ int main(int argc, char **argv) {
+         logWriter("Allocating %d raster data blocks of %d bytes\n", rasterDataBlocks, sizeof(float) * (blockSizeX + 1));
+         float *rasterData = new float[rasterDataBlocks * (blockSizeX + 1)];
+ 
+-        omp_lock_t readLock;
+-        omp_init_lock(&readLock);
++        // Datasets cannot be shared between threads, so each thread opens its own
++        std::vector<GDALDataset *> readers(MaxConcurrency.value, nullptr);
++        auto threadBand = [&](int t) -> GDALRasterBand * {
++            if (readers[t] == nullptr){
++                readers[t] = (GDALDataset *) GDALOpenEx( InputFile.value, GDAL_OF_RASTER | GDAL_OF_READONLY, NULL, NULL, NULL );
++                if (readers[t] == nullptr){
++                    std::cerr << "Cannot open " << InputFile.value << std::endl;
++                    exit(EXIT_FAILURE);
++                }
++            }
++            return readers[t]->GetRasterBand(BandNum.value);
++        };
+ 
+         // If there's a nodata value, we need to perform a first pass
+         // on the raster by checking for nodata values, as some blocks
+@@ -480,66 +490,22 @@ int main(int argc, char **argv) {
+         memset(emptyTable, false, subX * subY);
+ 
+         if (hasNoData){
+-            #pragma omp parallel for collapse(2)
+-            for (int blockX = 0; blockX < subX; blockX++){
+-                for (int blockY = 0; blockY < subY; blockY++){
+-                    int t = omp_get_thread_num();
+-                    int blockXPad = blockX == 0 ? 0 : 1; // Blocks > 0 need to re-add a column for seamless meshing
+-                    int blockYPad = blockY == 0 ? 0 : 1; // Blocks > 0 need to re-add a row for seamless meshing
+-                    int xOffset = blockX * blockSizeX - blockXPad;
+-                    int yOffset = blockY * blockSizeY - blockYPad;
+-
+-                    logWriter("Scanning block (%d,%d)\n", blockX, blockY);
+-
+-                    bool empty = true;
+-
+-                    omp_set_lock(&readLock);
+-                    for (int y = 0; y < blockSizeY + blockYPad; y++){
+-                        if (band->RasterIO( GF_Read, xOffset, yOffset + y, blockSizeX + blockXPad, 1,
+-                                            rasterData + t * (blockSizeX + 1), blockSizeX + blockXPad, 1, GDT_Float32, 0, 0 ) == CE_Failure){
+-                            std::cerr << "Cannot access raster data" << std::endl;
+-                            exit(EXIT_FAILURE);
+-                        }
+-                        for (int x = 0; x < blockSizeX + blockXPad; x++){
+-                            float z = (rasterData + t * (blockSizeX + 1))[x];
+-                            if (z != nodata){
+-                                empty = false;
+-                                y = blockSizeY + blockYPad; // Exit outer loop
+-                                break;
+-                            }
+-                        }
+-                    }
+-                    omp_unset_lock(&readLock);
+-
+-                    if (empty){
+-                        #pragma omp atomic
+-                        emptyBlocks++;
+-                        emptyTable[blockY * subX + blockX] = true;
+-                    }
+-                }
+-            }
+-        }
+-
+-        logWriter("Empty blocks: %d\n", emptyBlocks);
+-        numBlocks -= emptyBlocks;
+-
+-        #pragma omp parallel for collapse(2)
+-        for (int blockX = 0; blockX < subX; blockX++){
+-            for (int blockY = 0; blockY < subY; blockY++){
+-                if (emptyTable[blockY * subX + blockX]) continue;
+-
++            // Loop on a single index, as Visual Studio ignores collapse(2)
++            #pragma omp parallel for
++            for (int block = 0; block < subX * subY; block++){
++                int blockX = block / subY;
++                int blockY = block % subY;
+                 int t = omp_get_thread_num();
+                 int blockXPad = blockX == 0 ? 0 : 1; // Blocks > 0 need to re-add a column for seamless meshing
+                 int blockYPad = blockY == 0 ? 0 : 1; // Blocks > 0 need to re-add a row for seamless meshing
+                 int xOffset = blockX * blockSizeX - blockXPad;
+                 int yOffset = blockY * blockSizeY - blockYPad;
+ 
+-                Simplify::vertices[t]->clear();
+-                Simplify::triangles[t]->clear();
++                logWriter("Scanning block (%d,%d)\n", blockX, blockY);
+ 
+-                logWriter("Processing block (%d,%d)\n", blockX, blockY);
++                bool empty = true;
+ 
+-                omp_set_lock(&readLock);
++                GDALRasterBand *band = threadBand(t);
+                 for (int y = 0; y < blockSizeY + blockYPad; y++){
+                     if (band->RasterIO( GF_Read, xOffset, yOffset + y, blockSizeX + blockXPad, 1,
+                                         rasterData + t * (blockSizeX + 1), blockSizeX + blockXPad, 1, GDT_Float32, 0, 0 ) == CE_Failure){
+@@ -547,81 +513,130 @@ int main(int argc, char **argv) {
+                         exit(EXIT_FAILURE);
+                     }
+                     for (int x = 0; x < blockSizeX + blockXPad; x++){
+-                        Simplify::Vertex v;
+-                        v.p.x = xOffset + x;
+-                        v.p.y = yOffset + y;
+-                        v.p.z = (rasterData + t * (blockSizeX + 1))[x];
+-
+-                        Simplify::vertices[t]->push_back(v);
++                        float z = (rasterData + t * (blockSizeX + 1))[x];
++                        if (z != nodata){
++                            empty = false;
++                            y = blockSizeY + blockYPad; // Exit outer loop
++                            break;
++                        }
+                     }
+                 }
+-                omp_unset_lock(&readLock);
+-
+-                unsigned int cols = blockSizeX + blockXPad;
+-                unsigned int rows = blockSizeY + blockYPad;
+-
+-                for (unsigned int y = 0; y < rows - 1; y++){
+-                    for (unsigned int x = 0; x < cols - 1; x++){
+-                        Simplify::Triangle t1;
+-                        t1.v[0] = cols * (y + 1) + x;
+-                        t1.v[1] = cols * y + x + 1;
+-                        t1.v[2] = cols * y + x;
+-                        if (y == 0 || x == 0 || y == rows - 2 || x == cols - 2) t1.deleted = -1; // freeze
+-                        else t1.deleted = 0;
+-
+-                        if (!hasNoData ||
+-                           ((*Simplify::vertices[t])[t1.v[0]].p.z != nodata &&
+-                            (*Simplify::vertices[t])[t1.v[1]].p.z != nodata &&
+-                            (*Simplify::vertices[t])[t1.v[2]].p.z != nodata)){
+-                            Simplify::triangles[t]->push_back(t1);
+-                        }
+ 
+-                        Simplify::Triangle t2;
+-                        t2.v[0] = cols * (y + 1) + x;
+-                        t2.v[1] = cols * (y + 1) + x + 1;
+-                        t2.v[2] = cols * y + x + 1;
+-                        if (y == 0 || x == 0 || y == rows - 2 || x == cols - 2) t2.deleted = -1; // freeze
+-                        else t2.deleted = 0;
+-
+-                        if (!hasNoData ||
+-                           ((*Simplify::vertices[t])[t2.v[0]].p.z != nodata &&
+-                            (*Simplify::vertices[t])[t2.v[1]].p.z != nodata &&
+-                            (*Simplify::vertices[t])[t2.v[2]].p.z != nodata)){
+-                            Simplify::triangles[t]->push_back(t2);
+-                        }
++                if (empty){
++                    #pragma omp atomic
++                    emptyBlocks++;
++                    emptyTable[blockY * subX + blockX] = true;
++                }
++            }
++        }
++
++        logWriter("Empty blocks: %d\n", emptyBlocks);
++        numBlocks -= emptyBlocks;
++
++        #pragma omp parallel for schedule(dynamic, 1)
++        for (int block = 0; block < subX * subY; block++){
++            int blockX = block / subY;
++            int blockY = block % subY;
++            if (emptyTable[blockY * subX + blockX]) continue;
++
++            int t = omp_get_thread_num();
++            int blockXPad = blockX == 0 ? 0 : 1; // Blocks > 0 need to re-add a column for seamless meshing
++            int blockYPad = blockY == 0 ? 0 : 1; // Blocks > 0 need to re-add a row for seamless meshing
++            int xOffset = blockX * blockSizeX - blockXPad;
++            int yOffset = blockY * blockSizeY - blockYPad;
++
++            Simplify::vertices[t]->clear();
++            Simplify::triangles[t]->clear();
++
++            // Avoid growing (and copying) the vectors several times
++            size_t blockPixels = static_cast<size_t>(blockSizeX + blockXPad) * (blockSizeY + blockYPad);
++            Simplify::vertices[t]->reserve(blockPixels);
++            Simplify::triangles[t]->reserve(blockPixels * 2);
++
++            logWriter("Processing block (%d,%d)\n", blockX, blockY);
++
++            GDALRasterBand *band = threadBand(t);
++            for (int y = 0; y < blockSizeY + blockYPad; y++){
++                if (band->RasterIO( GF_Read, xOffset, yOffset + y, blockSizeX + blockXPad, 1,
++                                    rasterData + t * (blockSizeX + 1), blockSizeX + blockXPad, 1, GDT_Float32, 0, 0 ) == CE_Failure){
++                    std::cerr << "Cannot access raster data" << std::endl;
++                    exit(EXIT_FAILURE);
++                }
++                for (int x = 0; x < blockSizeX + blockXPad; x++){
++                    Simplify::Vertex v;
++                    v.p.x = xOffset + x;
++                    v.p.y = yOffset + y;
++                    v.p.z = (rasterData + t * (blockSizeX + 1))[x];
++
++                    Simplify::vertices[t]->push_back(v);
++                }
++            }
+ 
++            unsigned int cols = blockSizeX + blockXPad;
++            unsigned int rows = blockSizeY + blockYPad;
++
++            for (unsigned int y = 0; y < rows - 1; y++){
++                for (unsigned int x = 0; x < cols - 1; x++){
++                    Simplify::Triangle t1;
++                    t1.v[0] = cols * (y + 1) + x;
++                    t1.v[1] = cols * y + x + 1;
++                    t1.v[2] = cols * y + x;
++                    if (y == 0 || x == 0 || y == rows - 2 || x == cols - 2) t1.deleted = -1; // freeze
++                    else t1.deleted = 0;
++
++                    if (!hasNoData ||
++                       ((*Simplify::vertices[t])[t1.v[0]].p.z != nodata &&
++                        (*Simplify::vertices[t])[t1.v[1]].p.z != nodata &&
++                        (*Simplify::vertices[t])[t1.v[2]].p.z != nodata)){
++                        Simplify::triangles[t]->push_back(t1);
+                     }
++
++                    Simplify::Triangle t2;
++                    t2.v[0] = cols * (y + 1) + x;
++                    t2.v[1] = cols * (y + 1) + x + 1;
++                    t2.v[2] = cols * y + x + 1;
++                    if (y == 0 || x == 0 || y == rows - 2 || x == cols - 2) t2.deleted = -1; // freeze
++                    else t2.deleted = 0;
++
++                    if (!hasNoData ||
++                       ((*Simplify::vertices[t])[t2.v[0]].p.z != nodata &&
++                        (*Simplify::vertices[t])[t2.v[1]].p.z != nodata &&
++                        (*Simplify::vertices[t])[t2.v[2]].p.z != nodata)){
++                        Simplify::triangles[t]->push_back(t2);
++                    }
++
+                 }
++            }
+ 
+-                int trianglesPerBlock = (MaxVertexCount.value * 2) / numBlocks;
++            int trianglesPerBlock = (MaxVertexCount.value * 2) / numBlocks;
+ 
+-                // If we have a merge step,
+-                // overshoot the triangle count requirement
+-                // since we'll simplify the final mesh anyway.
+-                // This leads to more uniform meshes.
+-                if (numBlocks > 1) trianglesPerBlock = trianglesPerBlock * 3 / 2;
++            // If we have a merge step,
++            // overshoot the triangle count requirement
++            // since we'll simplify the final mesh anyway.
++            // This leads to more uniform meshes.
++            if (numBlocks > 1) trianglesPerBlock = trianglesPerBlock * 3 / 2;
+ 
+-                int target_count = std::min(trianglesPerBlock, static_cast<int>(Simplify::triangles[t]->size()));
++            int target_count = std::min(trianglesPerBlock, static_cast<int>(Simplify::triangles[t]->size()));
+ 
+-                logWriter("Sampled %d faces, target is %d\n", static_cast<int>(Simplify::triangles[t]->size()), target_count);
+-                // logWriter("Simplifying...\n");
+-                simplify(target_count, t);
++            logWriter("Sampled %d faces, target is %d\n", static_cast<int>(Simplify::triangles[t]->size()), target_count);
++            // logWriter("Simplifying...\n");
++            simplify(target_count, t);
+ 
+-                if (numBlocks <= 1){
+-                    transform(extent, t);
+-                    logWriter("Single block, saving to PLY\n");
+-                    saveFinal(OutputFile.value, t, EdgeSwapThreshold.value);
+-                }else{
+-                    // logWriter("Writing to binary file...");
+-                    std::stringstream ss;
+-                    ss << OutputFile.value << "." << blockX << "-" << blockY << ".bin";
+-                    writeBin(ss.str(), blockSizeX + blockXPad, blockSizeY + blockYPad, t);
+-                    // logWriter(" done!\n");
+-                }
++            if (numBlocks <= 1){
++                transform(extent, t);
++                logWriter("Single block, saving to PLY\n");
++                saveFinal(OutputFile.value, t, EdgeSwapThreshold.value);
++            }else{
++                // logWriter("Writing to binary file...");
++                std::stringstream ss;
++                ss << OutputFile.value << "." << blockX << "-" << blockY << ".bin";
++                writeBin(ss.str(), blockSizeX + blockXPad, blockSizeY + blockYPad, t);
++                // logWriter(" done!\n");
+             }
+         }
+ 
+         delete[] rasterData;
++        for (GDALDataset *reader : readers) if (reader != nullptr) GDALClose(reader);
+         GDALClose(dataset);
+ 
+         if (numBlocks > 1){

@@ -1,0 +1,188 @@
+diff --git a/main.cpp b/main.cpp
+index abc1c90..14a96f2 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -77,7 +77,9 @@ int main(int argc, char **argv) {
+         std::cout << "Input: " << inputFilename << std::endl;
+         std::cout << "Size: " << width << "x" << height << std::endl;
+ 
+-        GDALDataset *dst = dataset->GetDriver()->Create(outputFilename.c_str(), width, height, 1, GDT_Float32, papszOptions);
++        // the input can be in another format, for example a virtual raster
++        GDALDriver *driver = GetGDALDriverManager()->GetDriverByName("GTiff");
++        GDALDataset *dst = driver->Create(outputFilename.c_str(), width, height, 1, GDT_Float32, papszOptions);
+         if (dataset->GetSpatialRef() != nullptr){
+             dst->SetSpatialRef(dataset->GetSpatialRef());
+         }
+@@ -98,8 +100,8 @@ int main(int argc, char **argv) {
+         int subY = static_cast<int>(std::floor(static_cast<double>(height) / static_cast<double>(blockSizeY)));
+         int numBlocks = subX * subY;
+ 
+-        omp_lock_t readLock;
+-        omp_init_lock(&readLock);
++        // Datasets cannot be shared between threads, so each thread opens its own
++        std::vector<GDALDataset *> readers((std::min)(maxConcurrency, numBlocks), nullptr);
+ 
+         omp_lock_t writeLock;
+         omp_init_lock(&writeLock);
+@@ -131,89 +133,95 @@ int main(int argc, char **argv) {
+ 
+         size_t processed = 0;
+ 
+-        #pragma omp parallel for collapse(2)
+-        for (int blockX = 0; blockX < subX; blockX++){
+-            for (int blockY = 0; blockY < subY; blockY++){
+-                bool startX = blockX == 0;
+-                bool startY = blockY == 0;
+-                bool endX = blockX == subX - 1;
+-                bool endY = blockY == subY - 1;
+-                int padLeft = startX ? 0 : pad;
+-                int padRight = endX ? 0 : pad;
+-                int padTop = startY ? 0 : pad;
+-                int padBottom = endY ? 0 : pad;
+-
+-                int sizeX = (endX ? width - (blockSizeX * blockX) : blockSizeX) + padLeft + padRight;
+-                int sizeY = (endY ? height - (blockSizeY * blockY) : blockSizeY) + padTop + padBottom;
+-
+-                int t = omp_get_thread_num();
+-                int xOffset = blockX * blockSizeX - padLeft;
+-                int yOffset = blockY * blockSizeY - padTop;
+-
+-                float *rasterPtr = rasterBuffers[t];
+-                uint8_t *nodataPtr = nullptr;
+-                if (hasNoData) {
+-                    nodataPtr = nodataBuffers[t];
+-                    memset(nodataPtr, 0, sizeof(uint8_t) * pxCount);
+-                    memset(rasterPtr, nodata, sizeof(float) * pxCount);
+-                }
++        // Loop on a single index, as Visual Studio ignores collapse(2)
++        #pragma omp parallel for num_threads(static_cast<int>(readers.size()))
++        for (int block = 0; block < numBlocks; block++){
++            int blockX = block / subY;
++            int blockY = block % subY;
++            bool startX = blockX == 0;
++            bool startY = blockY == 0;
++            bool endX = blockX == subX - 1;
++            bool endY = blockY == subY - 1;
++            int padLeft = startX ? 0 : pad;
++            int padRight = endX ? 0 : pad;
++            int padTop = startY ? 0 : pad;
++            int padBottom = endY ? 0 : pad;
++
++            int sizeX = (endX ? width - (blockSizeX * blockX) : blockSizeX) + padLeft + padRight;
++            int sizeY = (endY ? height - (blockSizeY * blockY) : blockSizeY) + padTop + padBottom;
++
++            int t = omp_get_thread_num();
++            int xOffset = blockX * blockSizeX - padLeft;
++            int yOffset = blockY * blockSizeY - padTop;
++
++            float *rasterPtr = rasterBuffers[t];
++            uint8_t *nodataPtr = nullptr;
++            if (hasNoData) {
++                nodataPtr = nodataBuffers[t];
++                memset(nodataPtr, 0, sizeof(uint8_t) * pxCount);
++                memset(rasterPtr, nodata, sizeof(float) * pxCount);
++            }
+ 
+-                omp_set_lock(&readLock);
+-                if (band->RasterIO( GF_Read, xOffset, yOffset, sizeX, sizeY,
+-                                   rasterPtr, sizeX, sizeY, GDT_Float32, 0, 0 ) == CE_Failure){
+-                    std::cerr << "Cannot access raster data" << std::endl;
++            if (readers[t] == nullptr){
++                readers[t] = (GDALDataset *) GDALOpenEx( inputFilename.c_str(), GDAL_OF_RASTER | GDAL_OF_READONLY, NULL, NULL, NULL );
++                if (readers[t] == nullptr){
++                    std::cerr << "Cannot open " << inputFilename << std::endl;
+                     exit(EXIT_FAILURE);
+                 }
+-                omp_unset_lock(&readLock);
+-
+-                bool empty = true;
+-                if (hasNoData){
+-                    for (size_t i = 0; i < pxCount; i++){
+-                        if (rasterPtr[i] == nodata){
+-                            rasterPtr[i] = nanValue;
+-                            nodataPtr[i] = 1;
+-                        }else empty = false;
+-                    }
+-                }else empty = false;
++            }
++            if (readers[t]->GetRasterBand(1)->RasterIO( GF_Read, xOffset, yOffset, sizeX, sizeY,
++                               rasterPtr, sizeX, sizeY, GDT_Float32, 0, 0 ) == CE_Failure){
++                std::cerr << "Cannot access raster data" << std::endl;
++                exit(EXIT_FAILURE);
++            }
+ 
+-                if (!empty){
+-                    median_filter_2d<float>(sizeX, sizeY, radius, radius, 0, rasterPtr, rasterPtr);
++            bool empty = true;
++            if (hasNoData){
++                for (size_t i = 0; i < pxCount; i++){
++                    if (rasterPtr[i] == nodata){
++                        rasterPtr[i] = nanValue;
++                        nodataPtr[i] = 1;
++                    }else empty = false;
+                 }
++            }else empty = false;
++
++            if (!empty){
++                median_filter_2d<float>(sizeX, sizeY, radius, radius, 0, rasterPtr, rasterPtr);
++            }
+ 
+-                if (hasNoData){
+-                    for (size_t i = 0; i < pxCount; i++){
+-                        if (nodataPtr[i] || std::isnan(rasterPtr[i])){
+-                            rasterPtr[i] = nodata;
+-                        }
++            if (hasNoData){
++                for (size_t i = 0; i < pxCount; i++){
++                    if (nodataPtr[i] || std::isnan(rasterPtr[i])){
++                        rasterPtr[i] = nodata;
+                     }
+                 }
++            }
+ 
+-                int sizeXNoPad = sizeX - padLeft - padRight;
+-                int sizeYNoPad = sizeY - padTop - padBottom;
++            int sizeXNoPad = sizeX - padLeft - padRight;
++            int sizeYNoPad = sizeY - padTop - padBottom;
+ 
+-                omp_set_lock(&writeLock);
+-                if (writeBand->RasterIO( GF_Write, xOffset + padLeft, yOffset + padTop, sizeXNoPad, sizeYNoPad,
+-                                        rasterPtr + (sizeX * padTop) + padLeft, sizeXNoPad, sizeYNoPad, GDT_Float32, 0, sizeof(float) * sizeX) == CE_Failure){
+-                    std::cerr << "Cannot write raster data" << std::endl;
+-                    exit(EXIT_FAILURE);
+-                }
+-                omp_unset_lock(&writeLock);
++            omp_set_lock(&writeLock);
++            if (writeBand->RasterIO( GF_Write, xOffset + padLeft, yOffset + padTop, sizeXNoPad, sizeYNoPad,
++                                    rasterPtr + (sizeX * padTop) + padLeft, sizeXNoPad, sizeYNoPad, GDT_Float32, 0, sizeof(float) * sizeX) == CE_Failure){
++                std::cerr << "Cannot write raster data" << std::endl;
++                exit(EXIT_FAILURE);
++            }
++            omp_unset_lock(&writeLock);
+ 
+-                #pragma omp atomic
+-                processed++;
++            #pragma omp atomic
++            processed++;
+ 
+-                if (processed % 1000 == 0){
+-                    #pragma omp critical
+-                    {
+-                        std::cout << processed << "...";
+-                        std::flush(std::cout);
+-                    }
++            if (processed % 1000 == 0){
++                #pragma omp critical
++                {
++                    std::cout << processed << "...";
++                    std::flush(std::cout);
+                 }
+             }
+-
+         }
+ 
+         delete dst;
++        for (GDALDataset *reader : readers) delete reader;
+         delete dataset;
+ 
+         std::cout << processed <<  "... done" << std::endl << "Wrote " << outputFilename << std::endl;

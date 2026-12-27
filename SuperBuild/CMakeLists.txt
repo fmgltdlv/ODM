@@ -172,7 +172,7 @@ externalproject_add(dem2mesh
     # jmeshlib's vertex ring walks dereference a NULL edge, which segfaults the
     # -edgeSwapThreshold path ODM uses to build the 2.5D mesh.
     UPDATE_COMMAND    ""
-    PATCH_COMMAND     ${CMAKE_COMMAND} -P ${SB_ROOT_DIR}/cmake/apply-patch.cmake ${SB_ROOT_DIR}/cmake/dem2mesh-vertex-ring-null.patch
+    PATCH_COMMAND     ${CMAKE_COMMAND} -P ${SB_ROOT_DIR}/cmake/apply-patch.cmake ${SB_ROOT_DIR}/cmake/dem2mesh-vertex-ring-null.patch ${SB_ROOT_DIR}/cmake/dem2mesh.patch
     CMAKE_ARGS        -DCMAKE_INSTALL_PREFIX:PATH=${SB_INSTALL_DIR}
                       ${SB_EP_CMAKE_ARGS}
                       ${CONDA_CMAKE_ARGS}
@@ -204,7 +204,10 @@ externalproject_add(odm_orthophoto
 externalproject_add(fastrasterfilter
     DEPENDS           gdal
     GIT_REPOSITORY    https://github.com/OpenDroneMap/FastRasterFilter.git
-    GIT_TAG           main
+    # Fixed, so that the patch always applies
+    GIT_TAG           c5d6c074619e573f641c808f9bdd9d431a0b7e4b
+    UPDATE_COMMAND    ""
+    PATCH_COMMAND     ${CMAKE_COMMAND} -P ${SB_ROOT_DIR}/cmake/apply-patch.cmake ${SB_ROOT_DIR}/cmake/fastrasterfilter.patch
     PREFIX            ${SB_BINARY_DIR}/fastrasterfilter
     SOURCE_DIR        ${SB_SOURCE_DIR}/fastrasterfilter
     CMAKE_ARGS        -DCMAKE_INSTALL_PREFIX:PATH=${SB_INSTALL_DIR}

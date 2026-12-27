@@ -1,0 +1,67 @@
+diff --git a/point_io.cpp b/point_io.cpp
+index beec2cd..880e3ab 100644
+--- a/point_io.cpp
++++ b/point_io.cpp
+@@ -1,4 +1,7 @@
++#include <algorithm>
++#include <cstring>
+ #include <random>
++#include <vector>
+ #include <filesystem>
+ #include "point_io.hpp"
+ 
+@@ -137,6 +140,31 @@ PointSet *fastPlyReadPointSet(const std::string &filename, size_t decimation) {
+             i++;
+         }
+     }
++    else if (!decimate) {
++
++        // Read blocks of points, much faster than reading value by value
++        const size_t stride = sizeof(float) * (hasNormals ? 6 : 3) + (hasColors ? 3 : 0) + (hasViews ? 1 : 0);
++        const size_t blockSize = 1024 * 1024;
++        std::vector<char> buffer((std::min)(count, blockSize) * stride);
++
++        for (size_t start = 0; start < count; start += blockSize) {
++            const size_t n = (std::min)(blockSize, count - start);
++            reader.read(buffer.data(), static_cast<std::streamsize>(n * stride));
++            if (static_cast<size_t>(reader.gcount()) != n * stride)
++                throw std::runtime_error("Invalid PLY file (fewer points than expected)");
++
++            for (size_t j = 0; j < n; j++) {
++                float xyz[3];
++                std::memcpy(xyz, buffer.data() + j * stride, sizeof(xyz));
++
++                const size_t i = start + j;
++                r->x[i] = static_cast<double>(xyz[0]);
++                r->y[i] = static_cast<double>(xyz[1]);
++                r->z[i] = static_cast<double>(xyz[2]);
++                r->extent.update(r->x[i], r->y[i]);
++            }
++        }
++    }
+     else {
+ 
+         // Read points
+diff --git a/render.cpp b/render.cpp
+index b1b9dce..833dc36 100644
+--- a/render.cpp
++++ b/render.cpp
+@@ -132,13 +132,14 @@ void render(PointSet *pset, const std::string &outDir, const std::string &output
+         }
+     }
+ 
+-    // Sort tiles by decreasing radius
+-    std::sort(tiles.begin(), tiles.end(), 
++    // Sort tiles by decreasing radius, as the ones with the largest radius
++    // take longer and starting with them keeps all threads busy until the end
++    std::stable_sort(tiles.begin(), tiles.end(), 
+         [](Tile const &a, Tile const &b) {
+-            return a.radius < b.radius; 
++            return a.radius > b.radius; 
+         });
+     
+-    #pragma omp parallel for
++    #pragma omp parallel for schedule(dynamic, 1)
+     for (int i = 0; i < static_cast<int>(tiles.size()); i++){
+         const Tile &t = tiles[i];
+ 

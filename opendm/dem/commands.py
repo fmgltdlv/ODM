@@ -164,13 +164,13 @@ def create_dem(input_point_cloud, dem_type, output_type='max', radiuses=['0.56']
         
         # Merge filled scaled DEM with unfilled DEM using bilinear interpolation
         run('gdalbuildvrt -resolution highest -r bilinear "%s" "%s" "%s"' % (merged_vrt_path, geotiff_small_filled_path, tiles_vrt_path))
-        run('gdal_translate '
-            '-co NUM_THREADS={threads} '
-            '-co TILED=YES '
-            '-co BIGTIFF=IF_SAFER '
-            '-co COMPRESS=DEFLATE '
-            '--config GDAL_CACHEMAX {max_memory}% '
-            '"{merged_vrt}" "{geotiff}"'.format(**kwargs))
+        raster_vrt_path = merged_vrt_path
+    else:
+        raster_vrt_path = tiles_vrt_path
+
+    if apply_smoothing:
+        # Reads the tiles directly, there is no need to write them to a single file first
+        median_smoothing(raster_vrt_path, output_path, num_workers=max_workers)
     else:
         run('gdal_translate '
                 '-co NUM_THREADS={threads} '
@@ -178,12 +178,7 @@ def create_dem(input_point_cloud, dem_type, output_type='max', radiuses=['0.56']
                 '-co BIGTIFF=IF_SAFER '
                 '-co COMPRESS=DEFLATE '
                 '--config GDAL_CACHEMAX {max_memory}% '
-                '"{tiles_vrt}" "{geotiff}"'.format(**kwargs))
-
-    if apply_smoothing:
-        median_smoothing(geotiff_path, output_path, num_workers=max_workers)
-        os.remove(geotiff_path)
-    else:
+                '"{raster_vrt}" "{geotiff}"'.format(raster_vrt=raster_vrt_path, **kwargs))
         os.replace(geotiff_path, output_path)
 
     if os.path.exists(tiles_vrt_path):
