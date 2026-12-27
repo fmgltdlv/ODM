@@ -26,6 +26,73 @@ index 8128284..c4c1d31 100644
      SOURCE_DIR      ${CMAKE_SOURCE_DIR}/elibs/eigen
      CONFIGURE_COMMAND ""
      BUILD_COMMAND   ""
+diff --git a/libs/tex/generate_texture_atlases.cpp b/libs/tex/generate_texture_atlases.cpp
+index 07cabfb..cd6731f 100644
+--- a/libs/tex/generate_texture_atlases.cpp
++++ b/libs/tex/generate_texture_atlases.cpp
+@@ -7,6 +7,8 @@
+  * of the BSD 3-Clause license. See the LICENSE.txt file for details.
+  */
+ 
++#include <cstdint>
++#include <exception>
+ #include <set>
+ #include <list>
+ #include <iostream>
+@@ -119,11 +121,6 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
+ #else
+     std::ostream &tty = std::cout;
+ #endif
+-    // #pragma omp parallel
+-    // {
+-    // #pragma omp single
+-    // {
+-
+     while (!texture_patches.empty()) {
+         unsigned int texture_size = calculate_texture_size(texture_patches, settings);
+ 
+@@ -150,25 +147,29 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
+                 ++it;
+             }
+         }
+-// #if !defined(_MSC_VER)
+-//         #pragma omp task
+-// #endif
+-        texture_atlas->finalize();
+     }
+ 
+     std::cout << "\r\tWorking on atlas " << texture_atlases->size()
+         << " 100%... done." << std::endl;
+     util::WallTimer timer;
+     std::cout << "\tFinalizing texture atlases... " << std::flush;
+-// #if !defined(_MSC_VER)
+-//     #pragma omp taskwait
+-// #endif
++    /* Every patch has its place now. Copying the pixels and padding the edges is
++     * independent for each atlas. A single atlas copies its patches in parallel instead.
++     * Exceptions must not leave an OpenMP region: keep one and rethrow it. */
++    std::exception_ptr error;
++    std::int64_t const num_atlases = static_cast<std::int64_t>(texture_atlases->size());
++    #pragma omp parallel for schedule(dynamic) if(num_atlases > 1)
++    for (std::int64_t i = 0; i < num_atlases; ++i) {
++        try {
++            texture_atlases->at(i)->finalize();
++        } catch (...) {
++            #pragma omp critical
++            error = std::current_exception();
++        }
++    }
++    if (error)
++        std::rethrow_exception(error);
+     std::cout << "done. (Took: " << timer.get_elapsed_sec() << "s)" << std::endl;
+-
+-    // /* End of single region */
+-    // }
+-    // /* End of parallel region. */
+-    // }
+ }
+ 
+ TEX_NAMESPACE_END
 diff --git a/libs/tex/material_lib.cpp b/libs/tex/material_lib.cpp
 index 569369c..163de4a 100644
 --- a/libs/tex/material_lib.cpp
@@ -75,11 +142,165 @@ index 569369c..163de4a 100644
 +    if (error)
 +        std::rethrow_exception(error);
  }
+diff --git a/libs/tex/poisson_blending.cpp b/libs/tex/poisson_blending.cpp
+index 2bed1da..d0c9cf6 100644
+--- a/libs/tex/poisson_blending.cpp
++++ b/libs/tex/poisson_blending.cpp
+@@ -8,15 +8,16 @@
+  */
+ 
+ #include <cstdint>
+-#include <iostream>
++#include <vector>
+ 
+ #include <math/vector.h>
+ #include <Eigen/SparseCore>
+-#include <Eigen/SparseLU>
++#include <Eigen/SparseCholesky>
+ 
+ #include "poisson_blending.h"
+ 
+-typedef Eigen::SparseMatrix<float> SpMat;
++typedef double Scalar;
++typedef Eigen::SparseMatrix<Scalar> SpMat;
+ 
+ math::Vec3f simple_laplacian(int i, mve::FloatImage::ConstPtr img){
+     const int width = img->width();
+@@ -61,78 +62,59 @@ poisson_blend(mve::FloatImage::ConstPtr src, mve::ByteImage::ConstPtr mask,
+     const int height = dest->height();
+     const int channels = dest->channels();
+ 
++    /* Only pixels marked with 255 change, all others are fixed boundary conditions.
++     * With those moved to the right hand side, the (negated) system is symmetric and
++     * positive definite, so it can be solved with a Cholesky decomposition, which is
++     * much faster than a general LU decomposition. */
+     mve::Image<int>::Ptr indices = mve::Image<int>::create(width, height, 1);
+     indices->fill(-1);
+-    int index = 0;
++    std::vector<int> pixels;
+     for (int i = 0; i < n; ++i) {
+-        if (mask->at(i) != 0) {
+-            indices->at(i) = index;
+-            index += 1;
++        if (mask->at(i) == 255) {
++            indices->at(i) = static_cast<int>(pixels.size());
++            pixels.push_back(i);
+         }
+     }
+-    const int nnz = index;
+-
+-    std::vector<math::Vec3f> coefficients_b;
+-    coefficients_b.resize(nnz);
+-
+-    std::vector<Eigen::Triplet<float, int> > coefficients_A;
+-    coefficients_A.reserve(nnz); //TODO better estimate...
+-
+-    for (int i = 0; i < n; ++i) {
+-        const int row = indices->at(i);
+-        if (mask->at(i) == 128 || mask->at(i) == 64) {
+-            Eigen::Triplet<float, int> t(row, row, 1.0f);
+-            coefficients_A.push_back(t);
+-
+-            coefficients_b[row] = math::Vec3f(&dest->at(i, 0));
++    const int num_unknowns = static_cast<int>(pixels.size());
++    if (num_unknowns == 0) return;
++
++    Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic> b(num_unknowns, channels);
++
++    /* Rows are visited in order and only the lower triangle is needed. */
++    SpMat A(num_unknowns, num_unknowns);
++    A.reserve(Eigen::VectorXi::Constant(num_unknowns, 3));
++
++    for (int row = 0; row < num_unknowns; ++row) {
++        const int i = pixels[row];
++        const int neighbors[] = {i - width, i - 1, i + 1, i + width};
++
++        math::Vec3f l_d = simple_laplacian(i, dest);
++        math::Vec3f l_s = simple_laplacian(i, src);
++        math::Vec3f value = -(alpha * l_s + (1.0f - alpha) * l_d);
++
++        A.insert(row, row) = Scalar(4);
++        for (int neighbor : neighbors) {
++            const int col = indices->at(neighbor);
++            if (col == -1) {
++                value += math::Vec3f(&dest->at(neighbor, 0));
++            } else if (col > row) {
++                /* Column major: fill the column of this pixel. */
++                A.insert(col, row) = Scalar(-1);
++            }
+         }
+ 
+-        if (mask->at(i) == 255) {
+-            const int i01 = indices->at(i - width);
+-            const int i10 = indices->at(i - 1);
+-            const int i11 = indices->at(i);
+-            const int i12 = indices->at(i + 1);
+-            const int i21 = indices->at(i + width);
+-
+-            /* All neighbours should be eighter border conditions or part of the optimization. */
+-            assert(i01 != -1 && i10 != -1 && i11 != -1 && i12 != -1 && i21 != -1);
+-
+-            Eigen::Triplet<float, int> t01(row, i01, 1.0f);
+-
+-            Eigen::Triplet<float, int> t10(row, i10, 1.0f);
+-            Eigen::Triplet<float, int> t11(row, i11, -4.0f);
+-            Eigen::Triplet<float, int> t12(row, i12, 1.0f);
+-
+-            Eigen::Triplet<float, int> t21(row, i21, 1.0f);
+-
+-            Eigen::Triplet<float, int> triplets[] = {t01, t10, t11, t12, t21};
+-
+-            coefficients_A.insert(coefficients_A.end(), triplets, triplets + 5);
+-
+-            math::Vec3f l_d = simple_laplacian(i, dest);
+-            math::Vec3f l_s = simple_laplacian(i, src);
+-
+-            coefficients_b[row] = (alpha * l_s + (1.0f - alpha) * l_d);
+-        }
++        for (int channel = 0; channel < channels; ++channel)
++            b(row, channel) = value[channel];
+     }
++    A.makeCompressed();
+ 
+-    SpMat A(nnz, nnz);
+-    A.setFromTriplets(coefficients_A.begin(), coefficients_A.end());
+-
+-    Eigen::SparseLU<SpMat, Eigen::COLAMDOrdering<int> > solver;
++    Eigen::SimplicialLLT<SpMat, Eigen::Lower, Eigen::AMDOrdering<int> > solver;
+     solver.compute(A);
++    if (solver.info() != Eigen::Success) return; /* Keep the patch unblended. */
+ 
+-    for (int channel = 0; channel < channels; ++channel) {
+-        Eigen::VectorXf b(nnz);
+-        for (std::size_t i = 0; i < coefficients_b.size(); ++i)
+-            b[i] = coefficients_b[i][channel];
+-
+-        Eigen::VectorXf x(n);
+-        x = solver.solve(b);
++    Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic> const x = solver.solve(b);
+ 
+-        for (int i = 0; i < n; ++i) {
+-            int index = indices->at(i);
+-            if (index != -1) dest->at(i, channel) = x[index];
+-        }
+-    }
++    for (int row = 0; row < num_unknowns; ++row)
++        for (int channel = 0; channel < channels; ++channel)
++            dest->at(pixels[row], channel) = static_cast<float>(x(row, channel));
+ }
 diff --git a/libs/tex/texture_atlas.cpp b/libs/tex/texture_atlas.cpp
-index 1b7a95e..56c67ad 100644
+index 1b7a95e..e1f61a1 100644
 --- a/libs/tex/texture_atlas.cpp
 +++ b/libs/tex/texture_atlas.cpp
-@@ -44,8 +44,8 @@ void copy_into(typename mve::Image<T>::ConstPtr src, int x, int y,
+@@ -7,7 +7,6 @@
+  * of the BSD 3-Clause license. See the LICENSE.txt file for details.
+  */
+ 
+-#include <set>
+ #include <map>
+ 
+ #include <util/file_system.h>
+@@ -44,8 +43,8 @@ void copy_into(typename mve::Image<T>::ConstPtr src, int x, int y,
      assert(x >= 0 && x + src->width() + 2 * border <= dest->width());
      assert(y >= 0 && y + src->height() + 2 * border <= dest->height());
  
@@ -90,10 +311,12 @@ index 1b7a95e..56c67ad 100644
              int sx = i - border;
              int sy = j - border;
  
-@@ -79,6 +79,37 @@ float_to_raw_image (mve::FloatImage::ConstPtr image, float vmin, float vmax)
- typedef std::vector<std::pair<int, int> > PixelVector;
- typedef std::set<std::pair<int, int> > PixelSet;
+@@ -77,7 +76,37 @@ float_to_raw_image (mve::FloatImage::ConstPtr image, float vmin, float vmax)
+ }
  
+ typedef std::vector<std::pair<int, int> > PixelVector;
+-typedef std::set<std::pair<int, int> > PixelSet;
++
 +void
 +TextureAtlas::copy_patch(PendingCopy const & copy) {
 +    /* Update texture atlas and its validity mask. */
@@ -124,11 +347,10 @@ index 1b7a95e..56c67ad 100644
 +    }
 +    pending.clear();
 +}
-+
+ 
  bool
  TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
-     if (finalized) {
-@@ -93,23 +124,8 @@ TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
+@@ -93,23 +122,8 @@ TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
      Rect<int> rect(0, 0, width, height);
      if (!bin->insert(&rect)) return false;
  
@@ -154,7 +376,86 @@ index 1b7a95e..56c67ad 100644
  
      TexturePatch::Faces const & patch_faces = texture_patch->get_faces();
      TexturePatch::Texcoords const & patch_texcoords = texture_patch->get_texcoords();
-@@ -283,6 +299,7 @@ TextureAtlas::finalize() {
+@@ -151,15 +165,17 @@ TextureAtlas::apply_edge_padding(void) {
+     gauss[6] = 1.0f; gauss[7] = 2.0f; gauss[8] = 1.0f;
+     gauss /= 16.0f;
+ 
+-    /* Calculate the set of invalid pixels at the border of texture patches. */
+-    PixelSet invalid_border_pixels;
++    /* Calculate the invalid pixels at the border of texture patches. All pixels of a
++     * step only depend on the pixels of earlier steps, so their order doesn't matter. */
++    PixelVector invalid_border_pixels;
+     for (int y = 0; y < height; ++y) {
+         for (int x = 0; x < width; ++x) {
+             if (validity_mask->at(x, y, 0) == 255) continue;
+ 
+             /* Check the direct neighbourhood of all invalid pixels. */
+-            for (int j = -1; j <= 1; ++j) {
+-                for (int i = -1; i <= 1; ++i) {
++            bool border = false;
++            for (int j = -1; j <= 1 && !border; ++j) {
++                for (int i = -1; i <= 1 && !border; ++i) {
+                     int nx = x + i;
+                     int ny = y + j;
+                     /* If the invalid pixel has a valid neighbour: */
+@@ -167,8 +183,9 @@ TextureAtlas::apply_edge_padding(void) {
+                         0 <= ny && ny < height &&
+                         validity_mask->at(nx, ny, 0) == 255) {
+ 
+-                        /* Add the pixel to the set of invalid border pixels. */
+-                        invalid_border_pixels.insert(std::pair<int, int>(x, y));
++                        /* Add the pixel to the invalid border pixels. */
++                        invalid_border_pixels.push_back(std::pair<int, int>(x, y));
++                        border = true;
+                     }
+                 }
+             }
+@@ -177,11 +194,14 @@ TextureAtlas::apply_edge_padding(void) {
+ 
+     mve::ByteImage::Ptr new_validity_mask = validity_mask->duplicate();
+ 
++    /* Marks the pixels that are already in the list of the next step. */
++    std::vector<unsigned char> listed(static_cast<std::size_t>(width) * height, 0);
++
+     /* Iteratively dilate border pixels until padding constants are reached. */
+     for (unsigned int n = 0; n <= padding; ++n) {
+         PixelVector new_valid_pixels;
+ 
+-        PixelSet::iterator it = invalid_border_pixels.begin();
++        PixelVector::iterator it = invalid_border_pixels.begin();
+         for (;it != invalid_border_pixels.end(); it++) {
+             int x = it->first;
+             int y = it->second;
+@@ -228,7 +248,7 @@ TextureAtlas::apply_edge_padding(void) {
+              new_validity_mask->at(x, y, 0) = 255;
+         }
+ 
+-        /* Calculate the set of invalid pixels at the border of the valid area. */
++        /* Calculate the invalid pixels at the border of the valid area. */
+         for (std::size_t i = 0; i < new_valid_pixels.size(); ++i) {
+             int x = new_valid_pixels[i].first;
+             int y = new_valid_pixels[i].second;
+@@ -241,11 +261,18 @@ TextureAtlas::apply_edge_padding(void) {
+                          0 <= ny && ny < height &&
+                          new_validity_mask->at(nx, ny, 0) == 0) {
+ 
+-                         invalid_border_pixels.insert(std::pair<int, int>(nx, ny));
++                         unsigned char & mark = listed[static_cast<std::size_t>(ny) * width + nx];
++                         if (mark) continue;
++                         mark = 1;
++                         invalid_border_pixels.push_back(std::pair<int, int>(nx, ny));
+                     }
+                 }
+             }
+         }
++
++        for (std::pair<int, int> const & pixel : invalid_border_pixels) {
++            listed[static_cast<std::size_t>(pixel.second) * width + pixel.first] = 0;
++        }
+     }
+ }
+ 
+@@ -283,6 +310,7 @@ TextureAtlas::finalize() {
      }
  
      this->bin.reset();
@@ -180,3 +481,114 @@ index b41ed5d..0c1df86 100644
          template <typename T>
          void apply_edge_padding(void);
  
+diff --git a/libs/tex/texture_patch.cpp b/libs/tex/texture_patch.cpp
+index f98bbbb..208b112 100644
+--- a/libs/tex/texture_patch.cpp
++++ b/libs/tex/texture_patch.cpp
+@@ -7,7 +7,6 @@
+  * of the BSD 3-Clause license. See the LICENSE.txt file for details.
+  */
+ 
+-#include <set>
+ 
+ #include <math/functions.h>
+ #include <mve/image_color.h>
+@@ -192,34 +191,35 @@ TexturePatch::blend(mve::FloatImage::ConstPtr orig) {
+ }
+ 
+ typedef std::vector<std::pair<int, int> > PixelVector;
+-typedef std::set<std::pair<int, int> > PixelSet;
+ 
+ void
+ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+     int const width = blending_mask->width();
+     int const height = blending_mask->height();
+ 
+-    /* Calculate the set of valid pixels at the border of texture patch. */
+-    PixelSet valid_border_pixels;
++    /* Calculate the valid pixels at the border of texture patch. */
++    PixelVector valid_border_pixels;
+     for (int y = 0; y < height; ++y) {
+         for (int x = 0; x < width; ++x) {
+             if (validity_mask->at(x, y, 0) == 0) continue;
+ 
+             /* Valid border pixels need no invalid neighbours. */
+             if (x == 0 || x == width - 1 || y == 0 || y == height - 1) {
+-                valid_border_pixels.insert(std::pair<int, int>(x, y));
++                valid_border_pixels.push_back(std::pair<int, int>(x, y));
+                 continue;
+             }
+ 
+             /* Check the direct neighbourhood of all invalid pixels. */
+-            for (int j = -1; j <= 1; ++j) {
+-                for (int i = -1; i <= 1; ++i) {
++            bool border = false;
++            for (int j = -1; j <= 1 && !border; ++j) {
++                for (int i = -1; i <= 1 && !border; ++i) {
+                     int nx = x + i;
+                     int ny = y + j;
+                     /* If the valid pixel has a invalid neighbour: */
+                     if (validity_mask->at(nx, ny, 0) == 0) {
+-                        /* Add the pixel to the set of valid border pixels. */
+-                        valid_border_pixels.insert(std::pair<int, int>(x, y));
++                        /* Add the pixel to the valid border pixels. */
++                        valid_border_pixels.push_back(std::pair<int, int>(x, y));
++                        border = true;
+                     }
+                 }
+             }
+@@ -228,11 +228,14 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+ 
+     mve::ByteImage::Ptr inner_pixel = validity_mask->duplicate();
+ 
++    /* Marks the pixels that are already in the list of the next step. */
++    std::vector<unsigned char> listed(static_cast<std::size_t>(width) * height, 0);
++
+     /* Iteratively erode all border pixels. */
+     for (std::size_t i = 0; i < strip_width; ++i) {
+-        PixelVector new_invalid_pixels(valid_border_pixels.begin(), valid_border_pixels.end());
++        PixelVector new_invalid_pixels;
++        new_invalid_pixels.swap(valid_border_pixels);
+         PixelVector::iterator it;
+-        valid_border_pixels.clear();
+ 
+         /* Mark the new invalid pixels invalid in the validity mask. */
+         for (it = new_invalid_pixels.begin(); it != new_invalid_pixels.end(); ++it) {
+@@ -242,7 +245,7 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+              inner_pixel->at(x, y, 0) = 0;
+         }
+ 
+-        /* Calculate the set of valid pixels at the border of the valid area. */
++        /* Calculate the valid pixels at the border of the valid area. */
+         for (it = new_invalid_pixels.begin(); it != new_invalid_pixels.end(); ++it) {
+              int x = it->first;
+              int y = it->second;
+@@ -255,11 +258,18 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+                          0 <= ny && ny < height &&
+                          inner_pixel->at(nx, ny, 0) == 255) {
+ 
+-                         valid_border_pixels.insert(std::pair<int, int>(nx, ny));
++                         unsigned char & mark = listed[static_cast<std::size_t>(ny) * width + nx];
++                         if (mark) continue;
++                         mark = 1;
++                         valid_border_pixels.push_back(std::pair<int, int>(nx, ny));
+                      }
+                  }
+              }
+         }
++
++        for (std::pair<int, int> const & pixel : valid_border_pixels) {
++            listed[static_cast<std::size_t>(pixel.second) * width + pixel.first] = 0;
++        }
+     }
+ 
+     /* Sanitize blending mask. */
+@@ -287,7 +297,7 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+     }
+ 
+     /* Mark all border pixels. */
+-    PixelSet::iterator it;
++    PixelVector::iterator it;
+     for (it = valid_border_pixels.begin(); it != valid_border_pixels.end(); ++it) {
+          int x = it->first;
+          int y = it->second;
