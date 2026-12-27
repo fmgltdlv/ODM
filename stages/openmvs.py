@@ -111,6 +111,10 @@ class ODMOpenMVSStage(types.ODM_Stage):
 
             with open(densify_ini_file, 'w+') as f:
                 f.write("Optimize = 7\nMin Views Filter = 1\n")
+                if not use_gpu:
+                    # Half of the random tries per pixel (default 6): a third less time on the
+                    # CPU, with depthmaps about as close to each other as two runs with 6
+                    f.write("Random Iters = 3\n")
 
             # Written once fusion is done, before the points are filtered
             scene_dense_ply = os.path.join(tree.openmvs, 'scene_dense.ply')
