@@ -1,8 +1,25 @@
 diff --git a/src/OdmOrthoPhoto.cpp b/src/OdmOrthoPhoto.cpp
-index 565d916..a230b9e 100644
+index 565d916..c52b77a 100644
 --- a/src/OdmOrthoPhoto.cpp
 +++ b/src/OdmOrthoPhoto.cpp
-@@ -579,16 +579,13 @@ void OdmOrthoPhoto::createOrthoPhoto()
+@@ -3,6 +3,8 @@
+ #include <fstream>
+ #include <algorithm>
+ #include <cctype>
++#include <cstdlib>
++#include <future>
+ #include <string>
+ 
+ #include "OdmOrthoPhoto.hpp"
+@@ -237,6 +239,7 @@ cv::Mat OdmOrthoPhoto::readTexture(const std::string &filename){
+     if (texture.empty()){
+         // Try with GDAL instead
+         // this can happen with certain TIFF files (e.g. large 3 band 16bit TIFFs)
++        #pragma omp critical
+         log_ << "Cannot read " << filename << " with OpenCV, fallback to GDAL...\n";
+ 
+         GDALAllRegister();
+@@ -579,16 +582,13 @@ void OdmOrthoPhoto::createOrthoPhoto()
              }
  
              log_ << "Rendering " << material << " ... ";
@@ -26,7 +43,7 @@ index 565d916..a230b9e 100644
              }
  
              log_ << "done\n";
-@@ -704,7 +701,47 @@ Eigen::Transform<double, 3, Eigen::Affine> OdmOrthoPhoto::getROITransform(double
+@@ -704,7 +704,47 @@ Eigen::Transform<double, 3, Eigen::Affine> OdmOrthoPhoto::getROITransform(double
  }
  
  template <typename T>
@@ -75,7 +92,7 @@ index 565d916..a230b9e 100644
  {
      PointXYZ v1 = mesh.vertices[face.v1i];
      PointXYZ v2 = mesh.vertices[face.v2i];
-@@ -714,12 +751,6 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+@@ -714,12 +754,6 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
      Tex2D v2t = mesh.uvs[face.t2i];
      Tex2D v3t = mesh.uvs[face.t3i];
  
@@ -88,7 +105,7 @@ index 565d916..a230b9e 100644
      // Barycentric coordinates of the currently rendered point.
      double l1, l2, l3;
  
-@@ -842,9 +873,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+@@ -842,9 +876,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
          ctmdr = (midC-topC)/(midR-topR);
  
          // The first pixel row for the bottom part of the triangle.
@@ -100,7 +117,7 @@ index 565d916..a230b9e 100644
  
          // Traverse along row from top to middle.
          for(int rq = rqStart; rq < rqEnd; ++rq)
-@@ -895,9 +926,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+@@ -895,9 +929,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
          double cmb = midC;
  
          // The first pixel row for the bottom part of the triangle.
@@ -112,6 +129,127 @@ index 565d916..a230b9e 100644
  
          // Traverse along row from middle to bottom.
          for(int rq = rqStart; rq < rqEnd; ++rq)
+@@ -1027,10 +1061,42 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
+     if (!fin.is_open()) throw OdmOrthoPhotoException("Problem reading mesh file: " + inputFile);
+ 
+     std::string line;
+-    std::stringstream ss;
+ 
+     std::string currentFaceMat = "";
+ 
++    // Textures are read in parallel, while the geometry is loaded
++    std::vector<std::pair<std::string, std::string> > textureFiles; // material, path
++    std::vector<cv::Mat> textures;
++    std::future<void> texturesLoaded;
++
++    auto loadTextures = [&](){
++        textures.resize(textureFiles.size());
++
++        #pragma omp parallel for schedule(dynamic)
++        for (int i = 0; i < static_cast<int>(textureFiles.size()); i++){
++            textures[i] = readTexture(textureFiles[i].second);
++            if (textures[i].empty()){
++                #pragma omp critical
++                std::cerr << "Material texture could not be read: " << textureFiles[i].second << "\n";
++                exit(1);
++            }
++        }
++    };
++
++    // Same as reading with a stream (0 when there's no number)
++    auto readDouble = [](const char *&str){
++        char *end;
++        double value = std::strtod(str, &end);
++        str = end;
++        return value;
++    };
++    auto readFloat = [](const char *&str){
++        char *end;
++        float value = std::strtof(str, &end);
++        str = end;
++        return value;
++    };
++
+     while(std::getline(fin, line)){
+         size_t mtllibPos = line.find("mtllib ");
+         if (mtllibPos == 0){
+@@ -1065,17 +1131,8 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
+                                 if (mapFname.rfind(".") != std::string::npos){
+                                     fs::path matPath = p.parent_path() / mapFname;
+ 
+-                                    // Read file in memory
+                                     log_ << "Loading " << mapFname << "\n";
+-
+-                                    cv::Mat texture = readTexture(matPath.string());
+-                                    if(!texture.empty()){
+-                                        mesh.materials[currentMaterial] = texture;
+-                                    }else{
+-                                        std::cerr << "Material texture could not be read: " << mapFname << "\n";
+-                                        exit(1);                                        
+-                                    }
+-
++                                    textureFiles.push_back(std::make_pair(currentMaterial, matPath.string()));
+                                 }
+                             }
+                         }
+@@ -1084,20 +1141,22 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
+                     mtlFin.close();
+                 }
+             }
++
++            // Wait if there's more than one mtllib line
++            if (texturesLoaded.valid()) texturesLoaded.get();
++            texturesLoaded = std::async(std::launch::async, loadTextures);
+         }else if (line.find("v ") == 0){
+-            ss.str(line);
+-            ss.seekg(2);
++            const char *str = line.c_str() + 2;
+             PointXYZ v;
+-            ss >> v[0];
+-            ss >> v[1];
+-            ss >> v[2];
++            v[0] = readDouble(str);
++            v[1] = readDouble(str);
++            v[2] = readDouble(str);
+             mesh.vertices.push_back(v);
+         }else if (line.find("vt ") == 0){
+-            ss.str(line);
+-            ss.seekg(3);
++            const char *str = line.c_str() + 3;
+             Tex2D uv;
+-            ss >> uv[0];
+-            ss >> uv[1];
++            uv[0] = readFloat(str);
++            uv[1] = readFloat(str);
+             mesh.uvs.push_back(uv);
+         }else if (line.find("f ") == 0){
+             auto tokens = split(line, " ");
+@@ -1141,6 +1200,9 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
+     }
+ 
+     fin.close();
++
++    if (texturesLoaded.valid()) texturesLoaded.get();
++    for (size_t i = 0; i < textures.size(); i++) mesh.materials[textureFiles[i].first] = textures[i];
+ }
+ 
+ template <typename T>
+@@ -1156,9 +1218,12 @@ void OdmOrthoPhoto::inpaint(float threshold, int CV_TYPE) {
+     const int numBlockY = std::max(1, static_cast<int>(std::ceil(static_cast<float>(height - blockSizeY + 1) / static_cast<float>(blockSizeY))));
+     log_ << "Edge inpainting\n";
+ 
+-    #pragma omp parallel for collapse(2)
+-    for (int blockY = 0; blockY < numBlockY; blockY++){
+-        for (int blockX = 0; blockX < numBlockX; blockX++){
++    // A single loop, as not all compilers support collapse(2)
++    #pragma omp parallel for schedule(dynamic)
++    for (int block = 0; block < numBlockX * numBlockY; block++){
++        {
++            const int blockY = block / numBlockX;
++            const int blockX = block % numBlockX;
+             int startY = blockSizeY * blockY;
+             int endY = std::min(startY + blockSizeY, height);
+             if (blockY == numBlockY - 1) endY += height - endY;
 diff --git a/src/OdmOrthoPhoto.hpp b/src/OdmOrthoPhoto.hpp
 index 476e64f..ccdfe88 100644
 --- a/src/OdmOrthoPhoto.hpp

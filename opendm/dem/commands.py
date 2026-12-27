@@ -14,7 +14,6 @@ from datetime import datetime
 from opendm.vendor.gdal_fillnodata import main as gdal_fillnodata
 from opendm import log
 
-from .ground_rectification.rectify import run_rectification
 from . import pdal
 
 gdal_proximity = None
@@ -46,6 +45,9 @@ def classify(lasFile, scalar, slope, threshold, window):
     return lasFile
 
 def rectify(lasFile, reclassify_threshold=5, min_area=750, min_points=500):
+    # Slow to load, rarely needed
+    from .ground_rectification.rectify import run_rectification
+
     start = datetime.now()
 
     try:

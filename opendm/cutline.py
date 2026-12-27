@@ -9,9 +9,6 @@ from opendm import io
 from opendm import concurrency 
 from opendm import system
 
-from skimage.feature import canny
-from skimage.draw import line
-from skimage.graph import route_through_array
 import shapely
 from shapely.geometry import LineString, MultiPolygon, mapping, shape
 from shapely.ops import polygonize, unary_union
@@ -45,6 +42,11 @@ def largest_polygon(polygons):
     return largest
 
 def compute_cutline(orthophoto_file, crop_area_file, destination, max_concurrency=1, scale=1):
+    # Slow to load, rarely needed
+    from skimage.feature import canny
+    from skimage.draw import line
+    from skimage.graph import route_through_array
+
     if io.file_exists(orthophoto_file) and io.file_exists(crop_area_file):
         log.ODM_INFO("Computing cutline")
 

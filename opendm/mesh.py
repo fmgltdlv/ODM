@@ -6,7 +6,6 @@ from opendm import log
 from opendm import context
 from opendm import concurrency
 from opendm import point_cloud
-from scipy import signal
 import numpy as np
 
 def create_25dmesh(inPointCloud, outMesh, radius_steps=["0.05"], dsm_resolution=0.05, depth=8, samples=1, maxVertexCount=100000, available_cores=None, method='gridded', smooth_dsm=True, max_tiles=None):

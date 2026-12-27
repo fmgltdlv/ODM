@@ -137,6 +137,14 @@ def export_info_json(pointcloud_path, info_file_path):
 def export_summary_json(pointcloud_path, summary_file_path):
     system.run('pdal info --summary "{0}" > "{1}"'.format(pointcloud_path, summary_file_path))
 
+def get_bounds(pointcloud_path):
+    """
+    Bounds of a point cloud, from its header
+    """
+    import pdal
+    pipeline = pdal.Pipeline(json.dumps([pointcloud_path]))
+    return next(iter(pipeline.quickinfo.values()))['bounds']
+
 def rasterize_max(pointcloud_path, output_tif, resolution, dimension, srs, chunk_size=2000000):
     """
     Write an 8 bit raster where each cell holds the highest value of a dimension among
@@ -149,7 +157,7 @@ def rasterize_max(pointcloud_path, output_tif, resolution, dimension, srs, chunk
     from osgeo import gdal, osr
 
     pipeline = pdal.Pipeline(json.dumps([pointcloud_path]))
-    bounds = next(iter(pipeline.quickinfo.values()))['bounds']
+    bounds = get_bounds(pointcloud_path)
     min_x, min_y = bounds['minx'], bounds['miny']
     width = int((bounds['maxx'] - min_x) / resolution) + 1
     height = int((bounds['maxy'] - min_y) / resolution) + 1

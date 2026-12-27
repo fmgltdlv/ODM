@@ -1,7 +1,6 @@
 import os
 import shutil
 import json
-import codem
 import dataclasses
 import pdal
 import numpy as np
@@ -50,6 +49,9 @@ def reproject_raster(file, out_srs):
     return out_file
 
 def compute_alignment_matrix(input_laz, align_file, stats_dir):
+    # Slow to load, rarely needed
+    import codem
+
     if os.path.exists(stats_dir):
         shutil.rmtree(stats_dir)
     os.mkdir(stats_dir)

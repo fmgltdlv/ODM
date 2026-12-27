@@ -19,7 +19,6 @@ from opensfm.large import tools
 from opensfm.actions import export_openmvs, export_geocoords, undistort
 from opensfm.dataset import DataSet
 from opensfm.types import Reconstruction
-from opensfm import report
 from opendm.multispectral import get_photos_by_band
 from opendm.gpu import has_popsift_and_can_handle_texsize, has_gpu
 from opensfm import multiview, exif
@@ -593,6 +592,9 @@ class OSFMContext:
 
         osfm_report_path = self.path("stats", "report.pdf")
         if not os.path.exists(report_path) or rerun:
+            # Slow to load, needed only here
+            from opensfm import report
+
             data = DataSet(self.opensfm_project_path)
             pdf_report = report.Report(data, odm_stats)
             pdf_report.generate_report()

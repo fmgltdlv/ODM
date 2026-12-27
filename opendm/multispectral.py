@@ -8,9 +8,6 @@ from opendm import log
 from opendm.concurrency import parallel_map
 from opensfm.io import imread
 
-from skimage import exposure
-from skimage.morphology import disk
-from skimage.filters import rank, gaussian
 
 # Loosely based on https://github.com/micasense/imageprocessing/blob/master/micasense/utils.py
 
@@ -474,6 +471,9 @@ def find_ecc_homography(image_gray, align_image_gray, number_of_iterations=1000,
     # Define the motion model, scale the initial warp matrix to smallest level
     warp_matrix = np.eye(3, 3, dtype=np.float32)
 
+    # Slow to load, rarely needed
+    from skimage.filters import gaussian
+
     for level in range(pyramid_levels+1):
         ig = gradient(gaussian(image_gray_pyr[level]))
         aig = gradient(gaussian(align_image_pyr[level]))
@@ -588,6 +588,10 @@ def gradient(im, ksize=5):
     return grad
 
 def local_normalize(im):
+    # Slow to load, rarely needed
+    from skimage.morphology import disk
+    from skimage.filters import rank
+
     width, _ = im.shape
     disksize = int(width/5)
     if disksize % 2 == 0:

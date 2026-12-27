@@ -19,6 +19,7 @@ from opendm.cropper import Cropper
 from opendm import point_cloud
 from opendm.multispectral import get_primary_band_name
 from opendm.osfm import OSFMContext
+from stages.odm_report import start_point_cloud_statistics
 from opendm.boundary import as_polygon, export_to_bounds_files
 from opendm.align import compute_alignment_matrix, transform_point_cloud, transform_obj
 from opendm.utils import np_to_json
@@ -339,6 +340,7 @@ class ODMGeoreferencingStage(types.ODM_Stage):
                     os.remove(export_path)
             else:
                 point_cloud.post_point_cloud_steps(args, tree, self.rerun())
+                start_point_cloud_statistics(args, tree, reconstruction, outputs)
         else:
             log.ODM_WARNING('Found a valid georeferenced model in: %s'
                             % tree.odm_georeferencing_model_laz)
