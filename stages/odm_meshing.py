@@ -6,6 +6,7 @@ from opendm import system
 from opendm import context
 from opendm import mesh
 from opendm import gsd
+from opendm import concurrency
 from opendm import types
 from opendm.dem import commands
 
@@ -17,8 +18,10 @@ class ODMeshingStage(types.ODM_Stage):
         # define paths and create working directories
         system.mkdir_p(tree.odm_meshing)
 
-        # Create full 3D model unless --skip-3dmodel is set
-        if not args.skip_3dmodel:
+        # The 3D and 2.5D meshes only read the point cloud, so they are built side by side
+        tasks = []
+
+        def mesh_3d():
           if not io.file_exists(tree.odm_mesh) or self.rerun():
               log.ODM_INFO('Writing ODM Mesh file in: %s' % tree.odm_mesh)
 
@@ -32,12 +35,8 @@ class ODMeshingStage(types.ODM_Stage):
           else:
               log.ODM_WARNING('Found a valid ODM Mesh file in: %s' %
                               tree.odm_mesh)
-        
-        self.update_progress(50)
 
-        # Always generate a 2.5D mesh
-        # unless --use-3dmesh is set.
-        if not args.use_3dmesh:
+        def mesh_25d():
           if not io.file_exists(tree.odm_25dmesh) or self.rerun():
 
               log.ODM_INFO('Writing ODM 2.5D Mesh file in: %s' % tree.odm_25dmesh)
@@ -65,3 +64,13 @@ class ODMeshingStage(types.ODM_Stage):
               log.ODM_WARNING('Found a valid ODM 2.5D Mesh file in: %s' %
                               tree.odm_25dmesh)
 
+        # Create full 3D model unless --skip-3dmodel is set
+        if not args.skip_3dmodel:
+            tasks.append(mesh_3d)
+
+        # Always generate a 2.5D mesh
+        # unless --use-3dmesh is set.
+        if not args.use_3dmesh:
+            tasks.append(mesh_25d)
+
+        concurrency.run_side_by_side(tasks)

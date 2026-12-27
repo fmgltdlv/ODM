@@ -1,10 +1,12 @@
 import os, shutil
+from functools import partial
 
 from opendm import log
 from opendm import io
 from opendm import system
 from opendm import context
 from opendm import types
+from opendm import concurrency
 from opendm.multispectral import get_primary_band_name
 from opendm.photo import find_largest_photo_dim
 from opendm.objpacker import obj_pack
@@ -63,9 +65,9 @@ class ODMMvsTexStage(types.ODM_Stage):
             add_run(tree.opensfm_reconstruction_nvm)
         
         progress_per_run = 100.0 / len(nonloc.runs)
-        progress = 0.0
+        finished = []
 
-        for r in nonloc.runs:
+        def texture(r):
             if not io.dir_exists(r['out_dir']):
                 system.mkdir_p(r['out_dir'])
 
@@ -169,12 +171,19 @@ class ODMMvsTexStage(types.ODM_Stage):
                     nongeo_mtl = os.path.join(r['out_dir'], 'odm_textured_model.mtl')
                     shutil.copy(geo_mtl, nongeo_mtl)
 
-                progress += progress_per_run
-                self.update_progress(progress)
+                finished.append(r)
+                self.update_progress(progress_per_run * len(finished))
             else:
                 log.ODM_WARNING('Found a valid ODM Texture file in: %s'
                                 % odm_textured_model_obj)
-        
+
+        # The primary 3D and 2.5D models are independent. Other bands reuse the
+        # primary band's labeling files, so they have to wait for them.
+        concurrency.run_side_by_side([partial(texture, r) for r in nonloc.runs if r['primary']])
+        for r in nonloc.runs:
+            if not r['primary']:
+                texture(r)
+
         if args.optimize_disk_space:
             for r in nonloc.runs:
                 if io.file_exists(r['model']):

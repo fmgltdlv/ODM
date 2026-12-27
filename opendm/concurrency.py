@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from vmem import virtual_memory
 import os
 import sys
@@ -101,3 +102,26 @@ def parallel_map(func, items, max_workers=1, single_thread_fallback=True):
         # Boring, single thread processing
         for q in items:
             process_one(q)
+
+
+def run_side_by_side(tasks):
+    """
+    Run independent tasks (mostly waiting on external programs) at the same time.
+    A task that fails is run again on its own, in case it ran out of memory
+    because of the others.
+    """
+    if len(tasks) < 2:
+        for task in tasks:
+            task()
+        return
+
+    failed = []
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = [(pool.submit(task), task) for task in tasks]
+        for future, task in futures:
+            if future.exception() is not None:
+                log.ODM_WARNING("A parallel task failed (%s), will retry it on its own" % future.exception())
+                failed.append(task)
+
+    for task in failed:
+        task()
