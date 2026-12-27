@@ -75,3 +75,108 @@ index 569369c..163de4a 100644
 +    if (error)
 +        std::rethrow_exception(error);
  }
+diff --git a/libs/tex/texture_atlas.cpp b/libs/tex/texture_atlas.cpp
+index 1b7a95e..56c67ad 100644
+--- a/libs/tex/texture_atlas.cpp
++++ b/libs/tex/texture_atlas.cpp
+@@ -44,8 +44,8 @@ void copy_into(typename mve::Image<T>::ConstPtr src, int x, int y,
+     assert(x >= 0 && x + src->width() + 2 * border <= dest->width());
+     assert(y >= 0 && y + src->height() + 2 * border <= dest->height());
+ 
+-    for (int i = 0; i < src->width() + 2 * border; ++i) {
+-        for(int j = 0; j < src->height() + 2 * border; j++) {
++    for (int j = 0; j < src->height() + 2 * border; ++j) {
++        for (int i = 0; i < src->width() + 2 * border; ++i) {
+             int sx = i - border;
+             int sy = j - border;
+ 
+@@ -79,6 +79,37 @@ float_to_raw_image (mve::FloatImage::ConstPtr image, float vmin, float vmax)
+ typedef std::vector<std::pair<int, int> > PixelVector;
+ typedef std::set<std::pair<int, int> > PixelSet;
+ 
++void
++TextureAtlas::copy_patch(PendingCopy const & copy) {
++    /* Update texture atlas and its validity mask. */
++
++
++    if (image->get_type() == mve::IMAGE_TYPE_FLOAT){
++        copy_into<float>(copy.patch->get_image(), copy.x, copy.y, std::dynamic_pointer_cast<mve::FloatImage>(image), padding);
++    }else if (image->get_type() == mve::IMAGE_TYPE_UINT16){
++        mve::RawImage::Ptr patch_image = float_to_raw_image(
++                copy.patch->get_image(), 0.0f, 1.0f);
++        copy_into<uint16_t>(patch_image, copy.x, copy.y, std::dynamic_pointer_cast<mve::RawImage>(image), padding);
++    }else{
++        mve::ByteImage::Ptr patch_image = mve::image::float_to_byte_image(
++                copy.patch->get_image(), 0.0f, 1.0f);
++        copy_into<uint8_t>(patch_image, copy.x, copy.y, std::dynamic_pointer_cast<mve::ByteImage>(image), padding);
++    }
++
++    mve::ByteImage::ConstPtr patch_validity_mask = copy.patch->get_validity_mask();
++    copy_into<uint8_t>(patch_validity_mask, copy.x, copy.y, validity_mask, padding);
++}
++
++void
++TextureAtlas::copy_pending(void) {
++    int const count = static_cast<int>(pending.size());
++    #pragma omp parallel for schedule(dynamic)
++    for (int i = 0; i < count; ++i) {
++        copy_patch(pending[i]);
++    }
++    pending.clear();
++}
++
+ bool
+ TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
+     if (finalized) {
+@@ -93,23 +124,8 @@ TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
+     Rect<int> rect(0, 0, width, height);
+     if (!bin->insert(&rect)) return false;
+ 
+-    /* Update texture atlas and its validity mask. */
+-
+-
+-    if (image->get_type() == mve::IMAGE_TYPE_FLOAT){
+-        copy_into<float>(texture_patch->get_image(), rect.min_x, rect.min_y, std::dynamic_pointer_cast<mve::FloatImage>(image), padding);
+-    }else if (image->get_type() == mve::IMAGE_TYPE_UINT16){
+-        mve::RawImage::Ptr patch_image = float_to_raw_image(
+-                texture_patch->get_image(), 0.0f, 1.0f);
+-        copy_into<uint16_t>(patch_image, rect.min_x, rect.min_y, std::dynamic_pointer_cast<mve::RawImage>(image), padding);
+-    }else{
+-        mve::ByteImage::Ptr patch_image = mve::image::float_to_byte_image(
+-                texture_patch->get_image(), 0.0f, 1.0f);
+-        copy_into<uint8_t>(patch_image, rect.min_x, rect.min_y, std::dynamic_pointer_cast<mve::ByteImage>(image), padding);
+-    }
+-
+-    mve::ByteImage::ConstPtr patch_validity_mask = texture_patch->get_validity_mask();
+-    copy_into<uint8_t>(patch_validity_mask, rect.min_x, rect.min_y, validity_mask, padding);
++    /* The rectangles never overlap, so the pixels can be copied later, in parallel. */
++    pending.push_back(PendingCopy{texture_patch, rect.min_x, rect.min_y});
+ 
+     TexturePatch::Faces const & patch_faces = texture_patch->get_faces();
+     TexturePatch::Texcoords const & patch_texcoords = texture_patch->get_texcoords();
+@@ -283,6 +299,7 @@ TextureAtlas::finalize() {
+     }
+ 
+     this->bin.reset();
++    this->copy_pending();
+     if (image->get_type() == mve::IMAGE_TYPE_FLOAT){
+         this->apply_edge_padding<float>();
+     }else if (image->get_type() == mve::IMAGE_TYPE_UINT16){
+diff --git a/libs/tex/texture_atlas.h b/libs/tex/texture_atlas.h
+index b41ed5d..0c1df86 100644
+--- a/libs/tex/texture_atlas.h
++++ b/libs/tex/texture_atlas.h
+@@ -48,6 +48,13 @@ class TextureAtlas {
+ 
+         RectangularBin::Ptr bin;
+ 
++        /* Patches that have a place in the atlas but whose pixels are not copied yet. */
++        struct PendingCopy { TexturePatch::ConstPtr patch; int x; int y; };
++        std::vector<PendingCopy> pending;
++
++        void copy_patch(PendingCopy const & copy);
++        void copy_pending(void);
++
+         template <typename T>
+         void apply_edge_padding(void);
+ 
