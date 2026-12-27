@@ -2,6 +2,7 @@ import os
 import shutil
 import warnings
 import numpy as np
+from opendm import concurrency
 from opendm import location
 from opendm.gcp import GCPFile
 
@@ -451,6 +452,11 @@ class ODM_Stage:
         log.ODM_INFO('Running %s stage' % self.name)
         
         self.process(self.args, outputs)
+
+        last_stage = self.args.end_with == self.name or self.args.rerun == self.name or self.next_stage is None
+        if last_stage:
+            concurrency.wait_for_background_task(outputs)
+
         os.remove(running_file)
 
         # The tree variable should always be populated at this point

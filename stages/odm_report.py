@@ -8,6 +8,7 @@ from opendm import io
 from opendm import system
 from opendm import types
 from opendm.shots import get_geojson_shots_from_opensfm
+from opendm.concurrency import wait_for_background_task
 from opendm.osfm import OSFMContext
 from opendm import gsd
 from opendm.point_cloud import export_info_json, rasterize_max
@@ -87,6 +88,9 @@ class ODMReport(types.ODM_Stage):
             # Stop right here
             log.ODM_WARNING("Skipping report generation as requested")
             return
+
+        # Started at the end of the opensfm stage
+        wait_for_background_task(outputs, 'opensfm_stats')
 
         # Augment OpenSfM stats file with our own stats
         odm_stats_json = os.path.join(tree.odm_report, "stats.json")

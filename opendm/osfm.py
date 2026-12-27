@@ -16,7 +16,7 @@ from opendm import location
 from opendm.photo import find_largest_photo_dims, find_largest_photo
 from opensfm.large import metadataset
 from opensfm.large import tools
-from opensfm.actions import undistort
+from opensfm.actions import export_openmvs, export_geocoords, undistort
 from opensfm.dataset import DataSet
 from opensfm.types import Reconstruction
 from opensfm import report
@@ -89,6 +89,10 @@ class OSFMContext:
 
     def check_merge_partial_reconstructions(self):
         if self.reconstructed():
+            with open(self.recon_file()) as f:
+                if len(json.load(f)) < 2:
+                    return
+
             data = DataSet(self.opensfm_project_path)
             reconstructions = data.load_reconstruction()
             tracks_manager = data.load_tracks_manager()
@@ -482,6 +486,19 @@ class OSFMContext:
         else:
             log.ODM_INFO("Already extracted cameras")
     
+    def export_geocoords(self, proj4, offset_x, offset_y):
+        # Done here instead of running a program, which takes seconds to start
+        log.ODM_INFO("Exporting reconstruction to %s (offset: %s, %s)" % (proj4, offset_x, offset_y))
+        export_geocoords.run_dataset(DataSet(self.opensfm_project_path), proj4,
+                                     transformation=False, image_positions=False,
+                                     reconstruction=True, dense=False, output=None,
+                                     offset=(offset_x, offset_y))
+
+    def export_openmvs(self):
+        # Done here instead of running a program, which takes seconds to start
+        log.ODM_INFO("Exporting scene to OpenMVS")
+        export_openmvs.run_dataset(DataSet(self.opensfm_project_path), None)
+
     def convert_and_undistort(self, rerun=False, imageFilter=None, image_list=None, runId="nominal"):
         log.ODM_INFO("Undistorting %s ..." % self.opensfm_project_path)
         done_flag_file = self.path("undistorted", "%s_done.txt" % runId)

@@ -65,6 +65,9 @@ class ODMMvsTexStage(types.ODM_Stage):
         else:
             add_run(tree.opensfm_reconstruction_nvm)
         
+        # Started at the end of the opensfm stage
+        concurrency.wait_for_background_task(outputs, 'opensfm_nvm')
+
         progress_per_run = 100.0 / len(nonloc.runs)
         finished = []
 

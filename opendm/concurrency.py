@@ -121,6 +121,49 @@ def run_in_background(task):
         task()
 
 
+class BackgroundTask:
+    """
+    A task (mostly waiting on an external program) that keeps running while the
+    following stages are processed, until something needs its result.
+    """
+    def __init__(self, name, task):
+        self.name = name
+        self.task = task
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.future = self.pool.submit(task)
+
+    def wait(self):
+        """
+        Wait for the task to finish. If it failed it is run again on its own,
+        in case it ran out of memory because of what was running next to it.
+        """
+        self.pool.shutdown(wait=True)
+        if self.future.exception() is not None:
+            log.ODM_WARNING("%s failed in the background (%s), will retry it on its own" % (self.name, self.future.exception()))
+            self.task()
+
+
+def start_background_task(outputs, name, task):
+    """
+    Start a task that can go on after the current stage. Call wait_for_background_task
+    before using what it makes, or changing what it reads.
+    All tasks are waited for at the end of the last stage.
+    """
+    wait_for_background_task(outputs, name)
+    outputs.setdefault('background_tasks', {})[name] = BackgroundTask(name, task)
+
+
+def wait_for_background_task(outputs, name=None):
+    """
+    Wait for a task by name, or for all of them. Does nothing if it is not running.
+    """
+    tasks = outputs.get('background_tasks', {})
+    for n in ([name] if name is not None else list(tasks)):
+        task = tasks.pop(n, None)
+        if task is not None:
+            task.wait()
+
+
 def run_side_by_side(tasks):
     """
     Run independent tasks (mostly waiting on external programs) at the same time.

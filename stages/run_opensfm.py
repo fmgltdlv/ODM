@@ -16,7 +16,7 @@ from opendm import multispectral
 from opendm import thermal
 from opendm import nvm
 from opendm.photo import find_largest_photo
-from opendm.concurrency import run_in_background
+from opendm.concurrency import start_background_task, wait_for_background_task
 
 from opensfm.undistort import add_image_format_extension
 
@@ -61,8 +61,7 @@ class ODMOpenSfMStage(types.ODM_Stage):
 
         # We now switch to a geographic CRS
         if reconstruction.is_georeferenced() and (not io.file_exists(tree.opensfm_topocentric_reconstruction) or self.rerun()):
-            octx.run('export_geocoords --reconstruction --proj "%s" --offset-x %s --offset-y %s' % 
-                (reconstruction.georef.proj4(), reconstruction.georef.utm_east_offset, reconstruction.georef.utm_north_offset))
+            octx.export_geocoords(reconstruction.georef.proj4(), reconstruction.georef.utm_east_offset, reconstruction.georef.utm_north_offset)
             shutil.move(tree.opensfm_reconstruction, tree.opensfm_topocentric_reconstruction)
             shutil.move(tree.opensfm_geocoords_reconstruction, tree.opensfm_reconstruction)
         else:
@@ -180,11 +179,11 @@ class ODMOpenSfMStage(types.ODM_Stage):
 
             undistort_pipeline.append(align_to_primary_band)
 
-        if reconstruction.multi_camera or args.skip_report:
-            octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
-        else:
-            with run_in_background(export_stats):
-                octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
+        if not reconstruction.multi_camera and not args.skip_report:
+            # Only the report needs them, so this goes on during the next stages
+            start_background_task(outputs, 'opensfm_stats', export_stats)
+
+        octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
 
         self.update_progress(95)
 
@@ -196,7 +195,11 @@ class ODMOpenSfMStage(types.ODM_Stage):
             octx.convert_and_undistort(self.rerun(), undistort_callback, runId='primary')
 
         if not io.file_exists(tree.opensfm_reconstruction_nvm) or self.rerun():
-            octx.run('export_visualsfm --points')
+            if reconstruction.multi_camera:
+                octx.run('export_visualsfm --points')
+            else:
+                # Only the texturing needs it, so this goes on during the next stages
+                start_background_task(outputs, 'opensfm_nvm', lambda: octx.run('export_visualsfm --points'))
         else:
             log.ODM_WARNING('Found a valid OpenSfM NVM reconstruction file in: %s' %
                             tree.opensfm_reconstruction_nvm)
@@ -242,6 +245,10 @@ class ODMOpenSfMStage(types.ODM_Stage):
                 octx.run('export_ply --no-cameras --point-num-views')
             else:
                 log.ODM_WARNING("Found a valid PLY reconstruction in %s" % output_file)
+
+        if args.optimize_disk_space:
+            # About to delete files that are used by the background tasks
+            wait_for_background_task(outputs)
 
         cleanup_disk_space()
 

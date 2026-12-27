@@ -33,8 +33,7 @@ class ODMOpenMVSStage(types.ODM_Stage):
             # export reconstruction from opensfm
             openmvs_scene_file = os.path.join(tree.openmvs, "scene.mvs")
             if not io.file_exists(openmvs_scene_file) or self.rerun():
-                cmd = 'export_openmvs'
-                octx.run(cmd)
+                octx.export_openmvs()
             else:
                 log.ODM_WARNING("Found existing %s" % openmvs_scene_file)
             
