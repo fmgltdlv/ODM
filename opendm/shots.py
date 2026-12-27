@@ -23,6 +23,12 @@ def get_origin(shot):
     """The origin of the pose in world coordinates."""
     return -get_rotation_matrix(np.array(shot['rotation'])).T.dot(np.array(shot['translation']))
 
+def has_gps(shot):
+    """Whether the shot of an OpenSfM reconstruction has a known GPS position."""
+    # One value per axis; older versions of OpenSfM write a single value as gps_dop
+    accuracy = shot.get('gps_accuracy', shot.get('gps_dop'))
+    return accuracy is not None and bool(np.max(accuracy) < 999999)
+
 def get_geojson_shots_from_opensfm(reconstruction_file, utm_srs=None, utm_offset=None, pseudo_geotiff=None, a_matrix=None):
     """
     Extract shots from OpenSfM's reconstruction.json

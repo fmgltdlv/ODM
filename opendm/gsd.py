@@ -4,7 +4,7 @@ import numpy as np
 import math
 from functools import lru_cache
 from opendm import log
-from opendm.shots import get_origin
+from opendm.shots import get_origin, has_gps
 from scipy import spatial
 
 def rounded_gsd(reconstruction_json, default_value=None, ndigits=0, ignore_gsd=False):
@@ -121,7 +121,7 @@ def opensfm_reconstruction_average_gsd(reconstruction_json, use_all_shots=False)
     gsds = []
     for shotImage in reconstruction['shots']:
         shot = reconstruction['shots'][shotImage]
-        if use_all_shots or shot.get('gps_dop', 999999) < 999999:
+        if use_all_shots or has_gps(shot):
             camera = reconstruction['cameras'][shot['camera']]
             shot_origin = get_origin(shot)
             shot_height = shot_origin[2]

@@ -8,7 +8,7 @@ from pyproj import CRS
 from opendm.location import transformer
 from opendm.utils import double_quote
 from osgeo import ogr
-from opendm.shots import get_origin
+from opendm.shots import get_origin, has_gps
 
 def compute_boundary_from_shots(reconstruction_json, buffer=0, reconstruction_offset=(0, 0)):
     if not os.path.isfile(reconstruction_json):
@@ -22,7 +22,7 @@ def compute_boundary_from_shots(reconstruction_json, buffer=0, reconstruction_of
 
     for shot_image in reconstruction['shots']:
         shot = reconstruction['shots'][shot_image]
-        if shot.get('gps_dop', 999999) < 999999:
+        if has_gps(shot):
             camera = reconstruction['cameras'][shot['camera']]
 
             p = ogr.Geometry(ogr.wkbPoint)
