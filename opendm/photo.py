@@ -4,8 +4,6 @@ import os
 import math
 
 import exifread
-from concurrent.futures import ProcessPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
 import numpy as np
 from datetime import datetime, timedelta, timezone
 
@@ -95,28 +93,6 @@ class GPSRefMock:
     def __init__(self, ref):
         self.values = [ref]
 
-
-def load_photos(path_files, max_workers=1):
-    """
-    Read the metadata of many photos using several processes (EXIF parsing is
-    pure Python, so threads would not help).
-    :return a list in the order of path_files with None for corrupted photos
-    """
-    workers = min(max_workers, len(path_files))
-    if workers > 1 and len(path_files) >= 32:
-        try:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                return list(pool.map(_load_photo, path_files, chunksize=8))
-        except (OSError, BrokenProcessPool) as e:
-            log.ODM_WARNING("Cannot read photos in parallel, reading one at a time: %s" % str(e))
-
-    return [_load_photo(f) for f in path_files]
-
-def _load_photo(path_file):
-    try:
-        return ODM_Photo(path_file)
-    except PhotoCorruptedException:
-        return None
 
 class ODM_Photo:
     """ODMPhoto - a class for ODMPhotos"""
@@ -232,7 +208,11 @@ class ODM_Photo:
         xtags = {}
 
         with open(_path_file, 'rb') as f:
-            tags = exifread.process_file(f, details=True, extract_thumbnail=False)
+            # Maker notes are only used for the speed of DJI drones. Others are skipped, as they
+            # can be misread as huge values (2GB of memory and a second for each Sony photo)
+            tags = exifread.process_file(f, details=False, extract_thumbnail=False)
+            if 'Image Make' in tags and tags['Image Make'].printable == 'DJI':
+                tags = exifread.process_file(f, details=True, extract_thumbnail=False)
             try:
                 if 'Image Make' in tags:
                     try:

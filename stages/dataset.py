@@ -4,7 +4,7 @@ import json
 from opendm import context
 from opendm import io
 from opendm import types
-from opendm.photo import load_photos
+from opendm.photo import PhotoCorruptedException
 from opendm import log
 from opendm import system
 from opendm.geo import GeoFile
@@ -164,13 +164,14 @@ class ODMLoadDatasetStage(types.ODM_Stage):
                 photos = []
                 with open(tree.dataset_list, 'w') as dataset_list:
                     log.ODM_INFO("Loading %s images" % len(path_files))
-                    for f, p in zip(path_files, load_photos(path_files, args.max_concurrency)):
-                        if p is None:
+                    for f in path_files:
+                        try:
+                            p = types.ODM_Photo(f)
+                            p.set_mask(find_mask(f, masks))
+                            photos.append(p)
+                            dataset_list.write(photos[-1].filename + '\n')
+                        except PhotoCorruptedException:
                             log.ODM_WARNING("%s seems corrupted and will not be used" % os.path.basename(f))
-                            continue
-                        p.set_mask(find_mask(f, masks))
-                        photos.append(p)
-                        dataset_list.write(p.filename + '\n')
 
                 # Check if a geo file is available
                 if tree.odm_geo_file is not None and os.path.isfile(tree.odm_geo_file):
