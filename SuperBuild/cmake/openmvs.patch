@@ -434,10 +434,19 @@ index e824eae..69cfe90 100644
  	BasicPLY::Vertex vertex;
  	FOREACH(i, points) {
 diff --git a/libs/MVS/SceneDensify.cpp b/libs/MVS/SceneDensify.cpp
-index 4e4bcb4..f28ccbe 100644
+index 4e4bcb4..5ca66e5 100644
 --- a/libs/MVS/SceneDensify.cpp
 +++ b/libs/MVS/SceneDensify.cpp
-@@ -620,6 +620,11 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
+@@ -32,6 +32,8 @@
+ #include "Common.h"
+ #include "Scene.h"
+ #include "SceneDensify.h"
++#include <atomic>
++#include <vector>
+ #include "PatchMatchCUDA.h"
+ #include "DMapCache.h"
+ 
+@@ -620,6 +622,11 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
  		}
  
  		// run propagation and random refinement cycles on the reference data
@@ -449,7 +458,7 @@ index 4e4bcb4..f28ccbe 100644
  		for (unsigned iter=iterBegin; iter<iterEnd; ++iter) {
  			// create working threads
  			idxPixel = -1;
-@@ -633,6 +638,8 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
+@@ -633,6 +640,8 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
  					#endif
  					coords);
  				estimators.Last().lowResDepthMap = currentSizeResDepthMap;
@@ -458,7 +467,379 @@ index 4e4bcb4..f28ccbe 100644
  			}
  			ASSERT(estimators.size() == threads.size()+1);
  			FOREACH(i, threads)
-@@ -2496,19 +2503,12 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -1372,32 +1381,42 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+ {
+ 	TD_TIMER_STARTD();
+ 
+-	struct Proj {
+-		union {
+-			uint32_t idxPixel;
+-			struct {
+-				uint16_t x, y; // image pixel coordinates
+-			};
+-		};
+-		inline Proj() {}
+-		inline Proj(uint32_t _idxPixel) : idxPixel(_idxPixel) {}
+-		inline Proj(const ImageRef& ir) : x(ir.x), y(ir.y) {}
+-		inline ImageRef GetCoord() const { return ImageRef(x,y); }
++	// neighbor depth that can be fused with, or invalidated by, a depth of the reference image
++	struct Candidate {
++		IIndex idxImage;
++		ImageRef x;
++		Depth* pDepth;
++		uint32_t* pIdxPoint;
++		Depth depth;
++		float confidence;
++		PointCloud::Normal normal;
++		bool bAgree; // the two depths represent the same 3D point
++	};
++	// valid depth of the reference image
++	struct Reference {
++		int x;
++		uint32_t numCandidates;
++		uint32_t idxPoint;
++		PointCloud::Point point;
++		PointCloud::Normal normal;
++	};
++	struct Row {
++		size_t nDepths;
++		std::vector<Reference> references;
++		std::vector<Candidate> candidates;
+ 	};
+-	typedef SEACAVE::cList<Proj,const Proj&,0,4,uint32_t> ProjArr;
+-	typedef SEACAVE::cList<ProjArr,const ProjArr&,1,65536> ProjsArr;
+ 
+ 	// fuse all depth-maps, processing the best connected images first
+ 	const unsigned nMinViewsFuse(MINF(OPTDENSE::nMinViewsFuse, arrDepthData.size()));
+ 	const float normalError(COS(FD2R(OPTDENSE::fNormalDiffThreshold)));
+ 	const IIndex numDMapsReserveFusion(10);
+-	CLISTDEF0(Depth*) invalidDepths(0, 32);
++	std::vector<Row> rows(64); // processed together
++	std::vector<const Candidate*> invalidDepths;
+ 	size_t nDepths(0);
+ 	typedef TImage<cuint32_t> DepthIndex;
+ 	typedef cList<DepthIndex> DepthIndexArr;
+ 	DepthIndexArr arrDepthIdx(arrDepthData.size());
+ 	const size_t nPointsEstimate(arrDepthData.size() * 9000); //TODO: better estimate number of points
+-	ProjsArr projs(0, nPointsEstimate);
+ 	pointcloud.points.reserve(nPointsEstimate);
+ 	pointcloud.pointViews.reserve(nPointsEstimate);
+ 	pointcloud.pointWeights.reserve(nPointsEstimate);
+@@ -1432,7 +1451,7 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+ 		if (bEstimateNormal && depthData.normalMap.empty())
+ 			EstimateNormalMaps();
+ 		ASSERT(!depthData.images.empty() && !depthData.neighbors.empty());
+-		IIndex numNeighbors(0);
++		std::atomic<IIndex> numNeighbors(0);
+ 		#ifdef DENSE_USE_OPENMP
+ 		#pragma omp parallel for
+ 		for (int64_t i=0; i<(int64_t)depthData.neighbors.size(); ++i) {
+@@ -1468,108 +1487,185 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+ 			depthIdxs.memset((uint8_t)NO_ID);
+ 		}
+ 		const size_t nNumPointsPrev(pointcloud.points.size());
+-		for (int i=0; i<depthData.size.height; ++i) {
+-			for (int j=0; j<depthData.size.width; ++j) {
+-				const ImageRef x(j,i);
+-				const Depth depth(depthData.depthMap(x));
+-				if (depth == 0)
+-					continue;
+-				++nDepths;
+-				ASSERT(ISINSIDE(depth, depthData.dMin, depthData.dMax));
+-				uint32_t& idxPoint = depthIdxs(x);
+-				if (idxPoint != NO_ID)
+-					continue;
+-				// create the corresponding 3D point
+-				idxPoint = (uint32_t)pointcloud.points.size();
+-				PointCloud::Point& point = pointcloud.points.emplace_back();
+-				point = imageData.camera.TransformPointI2W(Point3(Point2f(x),depth));
+-				PointCloud::ViewArr& views = pointcloud.pointViews.emplace_back();
+-				views.emplace_back(idxImage);
+-				PointCloud::WeightArr& weights = pointcloud.pointWeights.emplace_back();
+-				REAL confidence(weights.emplace_back(Conf2Weight(depthData.confMap.empty() ? 1.f : depthData.confMap(x),depth)));
+-				ProjArr& pointProjs = projs.emplace_back();
+-				pointProjs.emplace_back(Proj(x));
+-				const PointCloud::Normal normal(!depthData.normalMap.empty() ? Cast<Normal::Type>(imageData.camera.R.t() * Cast<REAL>(depthData.normalMap(x))) : Normal(0, 0, -1));
+-				ASSERT(ISEQUAL(norm(normal), 1.f, 1e-2f), "Norm = ", norm(normal));
+-				// check the projection in the neighbor depth-maps
+-				Point3 X(point*confidence);
+-				Pixel32F C(Cast<float>(imageData.image(x))*confidence);
+-				PointCloud::Normal N(normal*confidence);
+-				invalidDepths.clear();
+-				for (const ViewScore& neighbor: depthData.neighbors) {
+-					const IIndex idxImageB(neighbor.ID);
+-					DepthData& depthDataB = arrDepthData[idxImageB];
+-					if (depthDataB.IsEmpty())
+-						continue;
+-					const Image& imageDataB = scene.images[idxImageB];
+-					const Point3f pt(imageDataB.camera.ProjectPointP3(point));
+-					if (pt.z <= 0)
+-						continue;
+-					const ImageRef xB(ROUND2INT(pt.x/pt.z), ROUND2INT(pt.y/pt.z));
+-					DepthMap& depthMapB = depthDataB.depthMap;
+-					if (!depthMapB.isInside(xB))
+-						continue;
+-					Depth& depthB = depthMapB(xB);
+-					if (depthB == 0)
++		// The points have to be fused in order, as each depth can be used only once.
++		// But finding the neighbor depths of each pixel does not depend on the other pixels:
++		// while fusing, depths can only become used or invalid. So for each block of rows:
++		//  1. find in parallel all neighbor depths that each pixel could use
++		//  2. in order, select the ones which are still available
++		//  3. compute in parallel the resulting points
++		for (int iBegin=0; iBegin<depthData.size.height; iBegin+=(int)rows.size()) {
++			const int nRows(MINF((int)rows.size(), depthData.size.height-iBegin));
++			#ifdef DENSE_USE_OPENMP
++			#pragma omp parallel for schedule(dynamic)
++			#endif
++			for (int r=0; r<nRows; ++r) {
++				Row& row = rows[r];
++				row.nDepths = 0;
++				row.references.clear();
++				row.candidates.clear();
++				for (int j=0; j<depthData.size.width; ++j) {
++					const ImageRef x(j,iBegin+r);
++					const Depth depth(depthData.depthMap(x));
++					if (depth == 0)
+ 						continue;
+-					uint32_t& idxPointB = arrDepthIdx[idxImageB](xB);
+-					if (idxPointB != NO_ID)
++					++row.nDepths;
++					ASSERT(ISINSIDE(depth, depthData.dMin, depthData.dMax));
++					if (depthIdxs(x) != NO_ID)
+ 						continue;
+-					if (IsDepthSimilar(pt.z, depthB, OPTDENSE::fDepthDiffThreshold)) {
+-						// check if normals agree
+-						const PointCloud::Normal normalB(!depthData.normalMap.empty() ? Cast<Normal::Type>(imageDataB.camera.R.t() * Cast<REAL>(depthDataB.normalMap(xB))) : Normal(0, 0, -1));
+-						ASSERT(ISEQUAL(norm(normalB), 1.f, 1e-2f), "Norm = ", norm(normalB));
+-						if (normal.dot(normalB) > normalError) {
+-							// add view to the 3D point
+-							ASSERT(views.FindFirst(idxImageB) == PointCloud::ViewArr::NO_INDEX);
+-							const float confidenceB(Conf2Weight(depthDataB.confMap.empty() ? 1.f : depthDataB.confMap(xB),depthB));
+-							const IIndex idx(views.InsertSort(idxImageB));
+-							weights.InsertAt(idx, confidenceB);
+-							pointProjs.InsertAt(idx, Proj(xB));
+-							idxPointB = idxPoint;
+-							X += imageDataB.camera.TransformPointI2W(Point3(Point2f(xB),depthB))*REAL(confidenceB);
+-							if (bEstimateColor)
+-								C += Cast<float>(imageDataB.image(xB))*confidenceB;
+-							if (bEstimateNormal)
+-								N += normalB*confidenceB;
+-							confidence += confidenceB;
++					// create the corresponding 3D point
++					Reference ref;
++					ref.x = j;
++					ref.point = imageData.camera.TransformPointI2W(Point3(Point2f(x),depth));
++					ref.normal = !depthData.normalMap.empty() ? PointCloud::Normal(Cast<Normal::Type>(imageData.camera.R.t() * Cast<REAL>(depthData.normalMap(x)))) : PointCloud::Normal(0, 0, -1);
++					ASSERT(ISEQUAL(norm(ref.normal), 1.f, 1e-2f), "Norm = ", norm(ref.normal));
++					// check the projection in the neighbor depth-maps
++					const size_t nCandidatesPrev(row.candidates.size());
++					for (const ViewScore& neighbor: depthData.neighbors) {
++						Candidate candidate;
++						candidate.idxImage = neighbor.ID;
++						DepthData& depthDataB = arrDepthData[candidate.idxImage];
++						if (depthDataB.IsEmpty() || arrDepthIdx[candidate.idxImage].empty())
++							continue;
++						const Image& imageDataB = scene.images[candidate.idxImage];
++						const Point3f pt(imageDataB.camera.ProjectPointP3(ref.point));
++						if (pt.z <= 0)
+ 							continue;
++						const ImageRef xB(ROUND2INT(pt.x/pt.z), ROUND2INT(pt.y/pt.z));
++						if (!depthDataB.depthMap.isInside(xB))
++							continue;
++						candidate.x = xB;
++						candidate.pDepth = &depthDataB.depthMap(xB);
++						candidate.depth = *candidate.pDepth;
++						if (candidate.depth == 0)
++							continue;
++						candidate.pIdxPoint = &arrDepthIdx[candidate.idxImage](xB).idx;
++						if (*candidate.pIdxPoint != NO_ID)
++							continue;
++						candidate.bAgree = false;
++						if (IsDepthSimilar(pt.z, candidate.depth, OPTDENSE::fDepthDiffThreshold)) {
++							// check if normals agree
++							candidate.normal = !depthData.normalMap.empty() ? PointCloud::Normal(Cast<Normal::Type>(imageDataB.camera.R.t() * Cast<REAL>(depthDataB.normalMap(xB)))) : PointCloud::Normal(0, 0, -1);
++							ASSERT(ISEQUAL(norm(candidate.normal), 1.f, 1e-2f), "Norm = ", norm(candidate.normal));
++							if (ref.normal.dot(candidate.normal) > normalError) {
++								candidate.bAgree = true;
++								candidate.confidence = Conf2Weight(depthDataB.confMap.empty() ? 1.f : depthDataB.confMap(xB),candidate.depth);
++							}
+ 						}
++						if (candidate.bAgree || pt.z < candidate.depth)
++							row.candidates.emplace_back(candidate);
+ 					}
+-					if (pt.z < depthB) {
+-						// discard depth
+-						invalidDepths.emplace_back(&depthB);
++					ref.numCandidates = (uint32_t)(row.candidates.size()-nCandidatesPrev);
++					row.references.emplace_back(ref);
++				}
++			}
++			const size_t nPointsPrev(pointcloud.points.size());
++			size_t nPoints(nPointsPrev);
++			for (int r=0; r<nRows; ++r) {
++				Row& row = rows[r];
++				nDepths += row.nDepths;
++				Candidate* pCandidate = row.candidates.data();
++				for (Reference& ref: row.references) {
++					// keep only the depths of this point, at the beginning of its candidates
++					Candidate* const pBegin = pCandidate;
++					Candidate* const pEnd = pCandidate+ref.numCandidates;
++					ref.idxPoint = (uint32_t)nPoints;
++					unsigned numViews(1);
++					invalidDepths.clear();
++					for (; pCandidate!=pEnd; ++pCandidate) {
++						if (*pCandidate->pDepth == 0 || *pCandidate->pIdxPoint != NO_ID) {
++							pCandidate->bAgree = false; // used or invalidated in the meantime
++							continue;
++						}
++						if (pCandidate->bAgree) {
++							*pCandidate->pIdxPoint = ref.idxPoint;
++							++numViews;
++						} else {
++							// discard depth
++							invalidDepths.emplace_back(pCandidate);
++						}
++					}
++					if (numViews < nMinViewsFuse) {
++						// remove point
++						for (Candidate* pC=pBegin; pC!=pEnd; ++pC)
++							if (pC->bAgree)
++								*pC->pIdxPoint = NO_ID;
++						ref.idxPoint = NO_ID;
++					} else {
++						// this point is valid, store it
++						depthIdxs(iBegin+r, ref.x) = ref.idxPoint;
++						++nPoints;
++						// invalidate all neighbor depths that do not agree with it
++						for (const Candidate* pC: invalidDepths)
++							*pC->pDepth = 0;
+ 					}
+ 				}
+-				if (views.size() < nMinViewsFuse) {
+-					// remove point
+-					FOREACH(v, views) {
+-						const IIndex idxImageB(views[v]);
+-						const ImageRef x(pointProjs[v].GetCoord());
+-						ASSERT(arrDepthIdx[idxImageB].isInside(x) && arrDepthIdx[idxImageB](x).idx != NO_ID);
+-						arrDepthIdx[idxImageB](x).idx = NO_ID;
++			}
++			if (nPoints == nPointsPrev)
++				continue;
++			if (pointcloud.points.capacity() < nPoints) {
++				const size_t nReserve(MAXF(nPoints, nPointsPrev+nPointsPrev/2));
++				pointcloud.points.reserve(nReserve);
++				pointcloud.pointViews.reserve(nReserve);
++				pointcloud.pointWeights.reserve(nReserve);
++				if (bEstimateColor)
++					pointcloud.colors.reserve(nReserve);
++				if (bEstimateNormal)
++					pointcloud.normals.reserve(nReserve);
++			}
++			pointcloud.points.resize(nPoints);
++			pointcloud.pointViews.resize(nPoints);
++			pointcloud.pointWeights.resize(nPoints);
++			if (bEstimateColor)
++				pointcloud.colors.resize(nPoints);
++			if (bEstimateNormal)
++				pointcloud.normals.resize(nPoints);
++			#ifdef DENSE_USE_OPENMP
++			#pragma omp parallel for schedule(dynamic)
++			#endif
++			for (int r=0; r<nRows; ++r) {
++				const Row& row = rows[r];
++				const Candidate* pCandidate = row.candidates.data();
++				for (const Reference& ref: row.references) {
++					const Candidate* const pBegin = pCandidate;
++					pCandidate += ref.numCandidates;
++					if (ref.idxPoint == NO_ID)
++						continue;
++					const ImageRef x(ref.x,iBegin+r);
++					PointCloud::ViewArr& views = pointcloud.pointViews[ref.idxPoint];
++					views.emplace_back(idxImage);
++					PointCloud::WeightArr& weights = pointcloud.pointWeights[ref.idxPoint];
++					REAL confidence(weights.emplace_back(Conf2Weight(depthData.confMap.empty() ? 1.f : depthData.confMap(x),depthData.depthMap(x))));
++					Point3 X(ref.point*confidence);
++					Pixel32F C(Cast<float>(imageData.image(x))*confidence);
++					PointCloud::Normal N(ref.normal*confidence);
++					for (const Candidate* pC=pBegin; pC!=pCandidate; ++pC) {
++						if (!pC->bAgree)
++							continue;
++						// add view to the 3D point
++						ASSERT(views.FindFirst(pC->idxImage) == PointCloud::ViewArr::NO_INDEX);
++						const Image& imageDataB = scene.images[pC->idxImage];
++						const IIndex idx(views.InsertSort(pC->idxImage));
++						weights.InsertAt(idx, pC->confidence);
++						X += imageDataB.camera.TransformPointI2W(Point3(Point2f(pC->x),pC->depth))*REAL(pC->confidence);
++						if (bEstimateColor)
++							C += Cast<float>(imageDataB.image(pC->x))*pC->confidence;
++						if (bEstimateNormal)
++							N += pC->normal*pC->confidence;
++						confidence += pC->confidence;
+ 					}
+-					projs.pop_back();
+-					pointcloud.pointWeights.pop_back();
+-					pointcloud.pointViews.pop_back();
+-					pointcloud.points.pop_back();
+-				} else {
+-					// this point is valid, store it
+ 					const REAL nrm(REAL(1)/confidence);
++					PointCloud::Point& point = pointcloud.points[ref.idxPoint];
+ 					point = X*nrm;
+ 					ASSERT(ISFINITE(point));
+ 					if (bEstimateColor)
+-						pointcloud.colors.emplace_back((C*(float)nrm).cast<uint8_t>());
++						pointcloud.colors[ref.idxPoint] = (C*(float)nrm).cast<uint8_t>();
+ 					if (bEstimateNormal)
+-						pointcloud.normals.emplace_back(normalized(N*(float)nrm));
+-					// invalidate all neighbor depths that do not agree with it
+-					for (Depth* pDepth: invalidDepths)
+-						*pDepth = 0;
++						pointcloud.normals[ref.idxPoint] = normalized(N*(float)nrm);
+ 				}
+ 			}
+ 		}
+ 		fusedDMaps[idxImage] = true;
+-		ASSERT(pointcloud.points.size() == pointcloud.pointViews.size() && pointcloud.points.size() == pointcloud.pointWeights.size() && pointcloud.points.size() == projs.size());
++		ASSERT(pointcloud.points.size() == pointcloud.pointViews.size() && pointcloud.points.size() == pointcloud.pointWeights.size());
+ 		DEBUG_ULTIMATE("Depth-map for reference image %3u fused using %u depth-maps: %u new points, %u/%u cached images (%s)",
+ 			idxImage, depthData.images.size()-1, pointcloud.points.size()-nNumPointsPrev, numImageNeighborsInCache, numImagesInCache, TD_TIMER_GET_FMT().c_str());
+ 		progress.display(numDMapsFused);
+@@ -1587,33 +1683,6 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+ 		numDMapsFused, nDepths, pointcloud.points.size(), ROUND2INT((100.f*pointcloud.points.size())/nDepths),
+ 		static_cast<double>(totalNumImageNeighborsInCache) / numDMapsFused,
+ 		static_cast<double>(totalNumImagesInCache) / numDMapsFused, TD_TIMER_GET_FMT().c_str());
+-
+-	if (bEstimateNormal && !pointcloud.points.empty() && pointcloud.normals.empty()) {
+-		// estimate normal also if requested (quite expensive if normal-maps not available)
+-		TD_TIMER_STARTD();
+-		pointcloud.normals.resize(pointcloud.points.size());
+-		const int64_t nPoints((int64_t)pointcloud.points.size());
+-		#ifdef DENSE_USE_OPENMP
+-		#pragma omp parallel for
+-		#endif
+-		for (int64_t i=0; i<nPoints; ++i) {
+-			PointCloud::WeightArr& weights = pointcloud.pointWeights[i];
+-			ASSERT(!weights.empty());
+-			IIndex idxView(0);
+-			float bestWeight = weights.front();
+-			for (IIndex idx=1; idx<weights.size(); ++idx) {
+-				const PointCloud::Weight& weight = weights[idx];
+-				if (bestWeight < weight) {
+-					bestWeight = weight;
+-					idxView = idx;
+-				}
+-			}
+-			const DepthData& depthData(arrDepthData[pointcloud.pointViews[i][idxView]]);
+-			ASSERT(depthData.IsValid() && !depthData.IsEmpty());
+-			depthData.GetNormal(projs[i][idxView].GetCoord(), pointcloud.normals[i]);
+-		}
+-		DEBUG_EXTRA("Normals estimated for the dense point-cloud: %u normals (%s)", pointcloud.GetSize(), TD_TIMER_GET_FMT().c_str());
+-	}
+ } // FuseDepthMaps
+ 
+ 
+@@ -2496,19 +2565,12 @@ void Scene::PointCloudFilter(int thRemove)
  		PointCloud::Index idxPoint;
  		Real distance;
  		int weight;
@@ -482,7 +863,7 @@ index 4e4bcb4..f28ccbe 100644
  		inline void Init(PointCloud::Index _idxPoint, const PointCloud::Point& X, int _weight) {
  			const Real thMaxDepth(1.02f);
  			idxPoint =_idxPoint;
-@@ -2527,50 +2527,61 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2527,50 +2589,61 @@ void Scene::PointCloudFilter(int thRemove)
  			FOREACHRAWPTR(pIdx, idices, size) {
  				const PointCloud::Index idx(*pIdx);
  				if (coneIntersect.Classify(pointcloud.points[idx], dist) == VISIBLE && !IsDepthSimilar(distance, dist, thSimilar)) {
