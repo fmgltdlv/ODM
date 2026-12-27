@@ -115,7 +115,11 @@ class ODMOpenMVSStage(types.ODM_Stage):
                 # CPU, with depthmaps about as close to each other as two runs with 6.
                 # Only the CPU code uses it, so it does not depend on has_gpu(), which
                 # can be true with a build or a computer that ends up using the CPU.
+                # Note: 2 is faster still (about 15% less depthmap time than 3), but it affects
+                # the quality of the final output slightly (noisier around trees and edges).
                 f.write("Random Iters = 3\n")
+                # Do not refine pixels with a good score that the previous iteration could not improve
+                f.write("Skip Settled = 1\n")
 
             # Written once fusion is done, before the points are filtered
             scene_dense_ply = os.path.join(tree.openmvs, 'scene_dense.ply')

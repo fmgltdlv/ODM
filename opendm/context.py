@@ -39,7 +39,30 @@ dem2points_path = os.path.join(superbuild_bin_path, 'dem2points')
 mvstex_path = os.path.join(superbuild_bin_path, "texrecon")
 
 # openmvs paths
-omvs_densify_path = os.path.join(superbuild_bin_path, "DensifyPointCloud")
+
+def _cpu_has_avx():
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            PF_AVX_INSTRUCTIONS_AVAILABLE = 39
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(PF_AVX_INSTRUCTIONS_AVAILABLE))
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return "avx" in line.split()
+    except (OSError, AttributeError):
+        pass
+    return False
+
+def _densify_path():
+    # The AVX version is only built for x86-64 CPU builds
+    path = os.path.join(superbuild_bin_path, "DensifyPointCloud")
+    avx_path = path + "_avx"
+    if os.path.isfile(avx_path + (".exe" if sys.platform == "win32" else "")) and _cpu_has_avx():
+        return avx_path
+    return path
+
+omvs_densify_path = _densify_path()
 omvs_reconstructmesh_path = os.path.join(superbuild_bin_path, "ReconstructMesh")
 
 fpcfilter_path = os.path.join(superbuild_bin_path, "FPCFilter")

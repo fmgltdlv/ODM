@@ -83,3 +83,30 @@ ExternalProject_Add(${_proj_name}
   LOG_CONFIGURE     OFF
   LOG_BUILD         OFF
 )
+
+# DensifyPointCloud spends most of the time of a CPU run. Build it a second time with
+# AVX, as DensifyPointCloud_avx; opendm/context.py uses it if the processor supports AVX,
+# and the regular one otherwise. CUDA builds estimate depthmaps on the GPU instead.
+if(NOT APPLE AND NOT SB_ENABLE_CUDA AND "${CMAKE_SYSTEM_PROCESSOR}" MATCHES "^(x86_64|AMD64|amd64)$")
+  ExternalProject_Add(${_proj_name}_avx
+    DEPENDS           ${_proj_name}
+    PREFIX            ${_SB_BINARY_DIR}_avx
+    TMP_DIR           ${_SB_BINARY_DIR}_avx/tmp
+    STAMP_DIR         ${_SB_BINARY_DIR}_avx/stamp
+    # Same (already patched) source as above
+    DOWNLOAD_COMMAND  ""
+    UPDATE_COMMAND    ""
+    SOURCE_DIR        ${SB_SOURCE_DIR}/${_proj_name}
+    CMAKE_ARGS
+      -DVCG_ROOT=${SB_VCG_ROOT}
+      -DOpenMVS_ENABLE_TESTS=OFF
+      -DOpenMVS_USE_CUDA=OFF
+      -DENABLE_AVX=ON
+      ${GPU_CMAKE_ARGS}
+      ${SB_EP_CMAKE_ARGS}
+      ${CONDA_CMAKE_ARGS}
+    BINARY_DIR        ${_SB_BINARY_DIR}_avx
+    BUILD_COMMAND     ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE} --target DensifyPointCloud
+    INSTALL_COMMAND   ${CMAKE_COMMAND} -DBUILD_DIR=<BINARY_DIR> -DINSTALL_DIR=${SB_INSTALL_DIR}/bin -DPROGRAM=DensifyPointCloud -DSUFFIX=${CMAKE_EXECUTABLE_SUFFIX} -P ${SB_ROOT_DIR}/cmake/install-avx.cmake
+  )
+endif()
