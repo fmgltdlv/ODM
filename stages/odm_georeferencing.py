@@ -23,6 +23,129 @@ from opendm.boundary import as_polygon, export_to_bounds_files
 from opendm.align import compute_alignment_matrix, transform_point_cloud, transform_obj
 from opendm.utils import np_to_json
 
+def can_skip_export(args, tree, reconstruction):
+    """
+    Only skip the export when nothing later reads the point cloud
+    """
+    return args.skip_pointcloud_export and reconstruction.is_georeferenced() and not (
+        args.dsm or args.dtm or getattr(args, '3d_tiles') or args.pc_csv or args.pc_las or args.pc_ept
+        or args.pc_copc or args.pc_classify or args.pc_rectify or tree.odm_align_file is not None
+        or len(reconstruction.photos) > args.split
+        or os.path.basename(os.path.dirname(tree.root_path)) == 'submodels')
+
+
+def early_export_path(tree):
+    return io.related_file_path(tree.odm_georeferencing_model_laz, postfix="_early")
+
+
+def can_export_early(args, tree, reconstruction):
+    """
+    Can the point cloud be exported while the models are being textured?
+    The georeferencing stage has to run afterwards to use it.
+    """
+    stage = 'odm_georeferencing'
+    rerun = args.rerun_all or (args.rerun_from is not None and stage in args.rerun_from)
+
+    return (reconstruction.is_georeferenced()
+        and not reconstruction.has_gcp() # GCP info is embedded in the point cloud
+        and args.rerun is None
+        and args.end_with != 'mvs_texturing'
+        and io.file_exists(tree.filtered_point_cloud)
+        and (rerun or not io.file_exists(tree.odm_georeferencing_model_laz)))
+
+
+def export_point_cloud(args, tree, reconstruction, export_path):
+    """
+    Export the georeferenced point cloud and compute the crop area from it
+    """
+    skip_export = can_skip_export(args, tree, reconstruction)
+    gcp_geojson_zip_export_file = tree.path("odm_georeferencing", "ground_control_points.zip")
+
+    cmd = f'pdal translate -i "{tree.filtered_point_cloud}" -o \"{export_path}\"'
+    stages = ["ferry"]
+    params = [
+        '--filters.ferry.dimensions="views => UserData"'
+    ]
+
+    log.ODM_INFO("Georeferencing point cloud")
+
+    stages.append("transformation")
+    utmoffset = reconstruction.georef.utm_offset()
+
+    # Establish appropriate las scale for export
+    las_scale = 0.001
+    filtered_point_cloud_stats = tree.path("odm_filterpoints", "point_cloud_stats.json")
+    # Function that rounds to the nearest 10
+    # and then chooses the one below so our
+    # las scale is sensible
+    def powerr(r):
+        return pow(10,round(math.log10(r))) / 10
+
+    if os.path.isfile(filtered_point_cloud_stats):
+        try:
+            with open(filtered_point_cloud_stats, 'r') as stats:
+                 las_stats = json.load(stats)
+                 spacing = powerr(las_stats['spacing'])
+                 log.ODM_INFO("las scale calculated as the minimum of 1/10 estimated spacing or %s, which ever is less." % las_scale)
+                 las_scale = min(spacing, 0.001)
+        except Exception as e:
+            log.ODM_WARNING("Cannot find file point_cloud_stats.json. Using default las scale: %s" % las_scale)
+    else:
+        log.ODM_INFO("No point_cloud_stats.json found. Using default las scale: %s" % las_scale)
+
+    params += [
+        f'--filters.transformation.matrix="1 0 0 {utmoffset[0]} 0 1 0 {utmoffset[1]} 0 0 1 0 0 0 0 1"',
+        f'--writers.las.offset_x={reconstruction.georef.utm_east_offset}' ,
+        f'--writers.las.offset_y={reconstruction.georef.utm_north_offset}',
+        f'--writers.las.scale_x={las_scale}',
+        f'--writers.las.scale_y={las_scale}',
+        f'--writers.las.scale_z={las_scale}',
+        '--writers.las.offset_z=0',
+        f'--writers.las.a_srs="{reconstruction.georef.proj4()}"' # HOBU this should maybe be WKT
+    ]
+
+    if reconstruction.has_gcp() and io.file_exists(gcp_geojson_zip_export_file):
+        if os.path.getsize(gcp_geojson_zip_export_file) <= 65535:
+            log.ODM_INFO("Embedding GCP info in point cloud")
+            params += [
+                '--writers.las.vlrs="{\\\"filename\\\": \\\"%s\\\", \\\"user_id\\\": \\\"ODM\\\", \\\"record_id\\\": 2, \\\"description\\\": \\\"Ground Control Points (zip)\\\"}"' % gcp_geojson_zip_export_file.replace(os.sep, "/")
+            ]
+        else:
+            log.ODM_WARNING("Cannot embed GCP info in point cloud, %s is too large" % gcp_geojson_zip_export_file)
+
+    if skip_export:
+        stages.insert(0, "decimation")
+        params.append('--filters.decimation.step=10')
+
+    if not skip_export or args.crop > 0:
+        system.run(cmd + ' ' + ' '.join(stages) + ' ' + ' '.join(params))
+
+    if args.crop > 0:
+        log.ODM_INFO("Calculating cropping area and generating bounds shapefile from point cloud")
+        cropper = Cropper(tree.odm_georeferencing, 'odm_georeferenced_model')
+
+        if args.fast_orthophoto:
+            decimation_step = 4
+        else:
+            decimation_step = 40
+
+        # More aggressive decimation for large datasets
+        if not args.fast_orthophoto:
+            decimation_step *= int(len(reconstruction.photos) / 1000) + 1
+            decimation_step = min(decimation_step, 95)
+
+        try:
+            if skip_export:
+                # already thinned by 10 above
+                decimation_step = max(1, decimation_step // 10)
+
+            cropper.create_bounds_gpkg(export_path, args.crop,
+                                        decimation_step=decimation_step)
+        except:
+            log.ODM_WARNING("Cannot calculate crop bounds! We will skip cropping")
+            args.crop = 0
+
+
 class ODMGeoreferencingStage(types.ODM_Stage):
     def process(self, args, outputs):
         tree = outputs['tree']
@@ -113,12 +236,7 @@ class ODMGeoreferencingStage(types.ODM_Stage):
             else:
                 log.ODM_WARNING("GCPs could not be loaded for writing to %s" % gcp_export_file)
 
-        # Only skip the export when nothing later reads the point cloud
-        skip_export = args.skip_pointcloud_export and reconstruction.is_georeferenced() and not (
-            args.dsm or args.dtm or getattr(args, '3d_tiles') or args.pc_csv or args.pc_las or args.pc_ept
-            or args.pc_copc or args.pc_classify or args.pc_rectify or tree.odm_align_file is not None
-            or len(reconstruction.photos) > args.split
-            or os.path.basename(os.path.dirname(tree.root_path)) == 'submodels')
+        skip_export = can_skip_export(args, tree, reconstruction)
 
         if args.skip_pointcloud_export and not skip_export:
             log.ODM_WARNING("Ignoring --skip-pointcloud-export, the point cloud is needed by other options")
@@ -129,92 +247,14 @@ class ODMGeoreferencingStage(types.ODM_Stage):
                 # A thinned temporary cloud is enough to work out the crop area
                 export_path = io.related_file_path(export_path, postfix="_bounds_source")
 
-            cmd = f'pdal translate -i "{tree.filtered_point_cloud}" -o \"{export_path}\"'
-            stages = ["ferry"]
-            params = [
-                '--filters.ferry.dimensions="views => UserData"'
-            ]
-
             if reconstruction.is_georeferenced():
-                log.ODM_INFO("Georeferencing point cloud")
-
-                stages.append("transformation")
-                utmoffset = reconstruction.georef.utm_offset()
-
-                # Establish appropriate las scale for export
-                las_scale = 0.001
-                filtered_point_cloud_stats = tree.path("odm_filterpoints", "point_cloud_stats.json")
-                # Function that rounds to the nearest 10
-                # and then chooses the one below so our
-                # las scale is sensible
-                def powerr(r):
-                    return pow(10,round(math.log10(r))) / 10
-
-                if os.path.isfile(filtered_point_cloud_stats):
-                    try:
-                        with open(filtered_point_cloud_stats, 'r') as stats:
-                             las_stats = json.load(stats)
-                             spacing = powerr(las_stats['spacing'])
-                             log.ODM_INFO("las scale calculated as the minimum of 1/10 estimated spacing or %s, which ever is less." % las_scale)
-                             las_scale = min(spacing, 0.001)
-                    except Exception as e:
-                        log.ODM_WARNING("Cannot find file point_cloud_stats.json. Using default las scale: %s" % las_scale)
+                if outputs.pop('point_cloud_exported', False) and io.file_exists(early_export_path(tree)):
+                    log.ODM_INFO("Using the point cloud exported during texturing")
+                    os.replace(early_export_path(tree), export_path)
                 else:
-                    log.ODM_INFO("No point_cloud_stats.json found. Using default las scale: %s" % las_scale)
-
-                params += [
-                    f'--filters.transformation.matrix="1 0 0 {utmoffset[0]} 0 1 0 {utmoffset[1]} 0 0 1 0 0 0 0 1"',
-                    f'--writers.las.offset_x={reconstruction.georef.utm_east_offset}' ,
-                    f'--writers.las.offset_y={reconstruction.georef.utm_north_offset}',
-                    f'--writers.las.scale_x={las_scale}',
-                    f'--writers.las.scale_y={las_scale}',
-                    f'--writers.las.scale_z={las_scale}',
-                    '--writers.las.offset_z=0',
-                    f'--writers.las.a_srs="{reconstruction.georef.proj4()}"' # HOBU this should maybe be WKT
-                ]
-
-                if reconstruction.has_gcp() and io.file_exists(gcp_geojson_zip_export_file):
-                    if os.path.getsize(gcp_geojson_zip_export_file) <= 65535:
-                        log.ODM_INFO("Embedding GCP info in point cloud")
-                        params += [
-                            '--writers.las.vlrs="{\\\"filename\\\": \\\"%s\\\", \\\"user_id\\\": \\\"ODM\\\", \\\"record_id\\\": 2, \\\"description\\\": \\\"Ground Control Points (zip)\\\"}"' % gcp_geojson_zip_export_file.replace(os.sep, "/")
-                        ]
-                    else:
-                        log.ODM_WARNING("Cannot embed GCP info in point cloud, %s is too large" % gcp_geojson_zip_export_file)
-
-                if skip_export:
-                    stages.insert(0, "decimation")
-                    params.append('--filters.decimation.step=10')
-
-                if not skip_export or args.crop > 0:
-                    system.run(cmd + ' ' + ' '.join(stages) + ' ' + ' '.join(params))
+                    export_point_cloud(args, tree, reconstruction, export_path)
 
                 self.update_progress(50)
-
-                if args.crop > 0:
-                    log.ODM_INFO("Calculating cropping area and generating bounds shapefile from point cloud")
-                    cropper = Cropper(tree.odm_georeferencing, 'odm_georeferenced_model')
-
-                    if args.fast_orthophoto:
-                        decimation_step = 4
-                    else:
-                        decimation_step = 40
-
-                    # More aggressive decimation for large datasets
-                    if not args.fast_orthophoto:
-                        decimation_step *= int(len(reconstruction.photos) / 1000) + 1
-                        decimation_step = min(decimation_step, 95)
-
-                    try:
-                        if skip_export:
-                            # already thinned by 10 above
-                            decimation_step = max(1, decimation_step // 10)
-
-                        cropper.create_bounds_gpkg(export_path, args.crop,
-                                                    decimation_step=decimation_step)
-                    except:
-                        log.ODM_WARNING("Cannot calculate crop bounds! We will skip cropping")
-                        args.crop = 0
 
                 if 'boundary' in outputs and args.crop == 0:
                     log.ODM_INFO("Using boundary JSON as cropping area")
@@ -225,8 +265,8 @@ class ODMGeoreferencingStage(types.ODM_Stage):
                     export_to_bounds_files(outputs['boundary'], reconstruction.get_proj_srs(), bounds_json, bounds_gpkg)
             else:
                 log.ODM_INFO("Converting point cloud (non-georeferenced)")
-                system.run(cmd + ' ' + ' '.join(stages) + ' ' + ' '.join(params))
-
+                system.run(f'pdal translate -i "{tree.filtered_point_cloud}" -o "{export_path}" '
+                           'ferry --filters.ferry.dimensions="views => UserData"')
 
             stats_dir = tree.path("opensfm", "stats", "codem")
             if os.path.exists(stats_dir) and self.rerun():

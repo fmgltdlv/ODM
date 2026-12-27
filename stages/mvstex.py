@@ -11,6 +11,7 @@ from opendm.multispectral import get_primary_band_name
 from opendm.photo import find_largest_photo_dim
 from opendm.objpacker import obj_pack
 from opendm.gltf import obj2glb
+from stages.odm_georeferencing import can_export_early, early_export_path, export_point_cloud
 
 class ODMMvsTexStage(types.ODM_Stage):
     def process(self, args, outputs):
@@ -177,12 +178,24 @@ class ODMMvsTexStage(types.ODM_Stage):
                 log.ODM_WARNING('Found a valid ODM Texture file in: %s'
                                 % odm_textured_model_obj)
 
-        # The primary 3D and 2.5D models are independent. Other bands reuse the
-        # primary band's labeling files, so they have to wait for them.
-        concurrency.run_side_by_side([partial(texture, r) for r in nonloc.runs if r['primary']])
-        for r in nonloc.runs:
-            if not r['primary']:
-                texture(r)
+        def texture_all():
+            # The primary 3D and 2.5D models are independent. Other bands reuse the
+            # primary band's labeling files, so they have to wait for them.
+            concurrency.run_side_by_side([partial(texture, r) for r in nonloc.runs if r['primary']])
+            for r in nonloc.runs:
+                if not r['primary']:
+                    texture(r)
+
+        if can_export_early(args, tree, reconstruction):
+            # The export mostly uses a single core, don't make later stages wait for it
+            if not io.dir_exists(tree.odm_georeferencing):
+                system.mkdir_p(tree.odm_georeferencing)
+
+            with concurrency.run_in_background(partial(export_point_cloud, args, tree, reconstruction, early_export_path(tree))):
+                texture_all()
+            outputs['point_cloud_exported'] = True
+        else:
+            texture_all()
 
         if args.optimize_disk_space:
             for r in nonloc.runs:
