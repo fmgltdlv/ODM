@@ -1,4 +1,6 @@
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from opendm import log
 from opendm import system
 from opendm.cropper import Cropper
@@ -10,6 +12,7 @@ import fiona
 from edt import edt
 from rasterio.transform import Affine, rowcol
 from rasterio.mask import mask
+from rasterio.windows import bounds as window_bounds
 from opendm import io
 from opendm.tiles.tiler import generate_orthophoto_tiles
 from opendm.cogeo import convert_to_cogeo
@@ -194,7 +197,7 @@ def post_orthophoto_steps(args, bounds_file_path, orthophoto_file, orthophoto_ti
     generate_extent_polygon(orthophoto_file)
     generate_tfw(orthophoto_file)
 
-def compute_mask_raster(input_raster, vector_mask, output_raster, blend_distance=20, only_max_coords_feature=False):
+def compute_mask_raster(input_raster, vector_mask, output_raster, blend_distance=20, only_max_coords_feature=False, max_concurrency=1):
     if not os.path.exists(input_raster):
         log.ODM_WARNING("Cannot mask raster, %s does not exist" % input_raster)
         return
@@ -205,7 +208,7 @@ def compute_mask_raster(input_raster, vector_mask, output_raster, blend_distance
 
     log.ODM_INFO("Computing mask raster: %s" % output_raster)
 
-    with rasterio.open(input_raster, 'r') as rast:
+    with rasterio.open(input_raster, 'r', NUM_THREADS=max_concurrency) as rast:
         with fiona.open(vector_mask) as src:
             burn_features = src
 
@@ -235,20 +238,20 @@ def compute_mask_raster(input_raster, vector_mask, output_raster, blend_distance
                 else:
                     log.ODM_WARNING("%s does not have an alpha band, cannot blend cutline!" % input_raster)
 
-            with rasterio.open(output_raster, 'w', BIGTIFF="IF_SAFER", **rast.profile) as dst:
+            with rasterio.open(output_raster, 'w', BIGTIFF="IF_SAFER", NUM_THREADS=max_concurrency, **rast.profile) as dst:
                 dst.colorinterp = rast.colorinterp
                 dst.write(out_image)
 
             return output_raster
 
-def feather_raster(input_raster, output_raster, blend_distance=20):
+def feather_raster(input_raster, output_raster, blend_distance=20, max_concurrency=1):
     if not os.path.exists(input_raster):
         log.ODM_WARNING("Cannot feather raster, %s does not exist" % input_raster)
         return
 
     log.ODM_INFO("Computing feather raster: %s" % output_raster)
     
-    with rasterio.open(input_raster, 'r') as rast:
+    with rasterio.open(input_raster, 'r', NUM_THREADS=max_concurrency) as rast:
         out_image = rast.read()
         if blend_distance > 0:
             if out_image.shape[0] >= 4:
@@ -260,7 +263,7 @@ def feather_raster(input_raster, output_raster, blend_distance=20):
             else:
                 log.ODM_WARNING("%s does not have an alpha band, cannot feather raster!" % input_raster)
 
-        with rasterio.open(output_raster, 'w', BIGTIFF="IF_SAFER", **rast.profile) as dst:
+        with rasterio.open(output_raster, 'w', BIGTIFF="IF_SAFER", NUM_THREADS=max_concurrency, **rast.profile) as dst:
             dst.colorinterp = rast.colorinterp
             dst.write(out_image)
 
@@ -339,93 +342,108 @@ def merge(input_ortho_and_ortho_cuts, output_orthophoto, orthophoto_vars={}, mer
     if merge_skip_blending:
         log.ODM_INFO("Skipping second and third pass orthophoto blending, as --merge-skip-blending passed")
 
+    dst_count = profile["count"]
+    max_workers = max(1, int(orthophoto_vars.get('NUM_THREADS', 1)))
+    thread = threading.local()
+    opened = []
+
+    def get_sources():
+        # Datasets cannot be shared between threads
+        if not hasattr(thread, 'sources'):
+            thread.sources = [(rasterio.open(o), rasterio.open(c)) for o,c in inputs]
+            opened.extend(thread.sources)
+        return thread.sources
+
+    def read_window(src, block_bounds, dst_shape):
+        left, bottom, right, top = block_bounds
+        src_window = tuple(zip(rowcol(
+                src.transform, left, top, op=round, precision=precision
+            ), rowcol(
+                src.transform, right, bottom, op=round, precision=precision
+            )))
+        (row_start, row_stop), (col_start, col_stop) = src_window
+
+        temp = np.zeros(dst_shape, dtype=dtype)
+        if row_stop <= 0 or col_stop <= 0 or row_start >= src.height or col_start >= src.width:
+            return temp # No data here
+
+        # Reading past the edges is much slower
+        inside = row_start >= 0 and col_start >= 0 and row_stop <= src.height and col_stop <= src.width
+        return src.read(
+            out=temp, window=src_window, boundless=not inside, masked=False
+        )
+
+    def merge_block(dst_window):
+        sources = get_sources()
+        block_bounds = window_bounds(dst_window, output_transform)
+        blocksize = dst_window.width
+        dst_shape = (dst_count, dst_window.height, dst_window.width)
+
+        # initialize array destined for the block
+        dstarr = np.zeros(dst_shape, dtype=dtype)
+
+        # First pass, write all rasters naively without blending
+        for src, _ in sources:
+            temp = read_window(src, block_bounds, dst_shape)
+
+            # pixels without data yet are available to write
+            write_region = np.logical_and(
+                (dstarr[-1] == 0), (temp[-1] != 0)  # 0 is nodata
+            )
+            np.copyto(dstarr, temp, where=write_region)
+
+            # check if dest has any nodata pixels available
+            if np.count_nonzero(dstarr[-1]) == blocksize:
+                break
+
+        # Skip expensive blending operations if flag passed
+        if merge_skip_blending:
+            return dstarr
+
+        # Second pass, write all feathered rasters
+        # blending the edges
+        for src, _ in sources:
+            temp = read_window(src, block_bounds, dst_shape)
+
+            where = temp[-1] != 0
+            for b in range(0, num_bands):
+                blended = temp[-1] / 255.0 * temp[b] + (1 - temp[-1] / 255.0) * dstarr[b]
+                np.copyto(dstarr[b], blended, casting='unsafe', where=where)
+            dstarr[-1][where] = 255.0
+
+            # check if dest has any nodata pixels available
+            if np.count_nonzero(dstarr[-1]) == blocksize:
+                break
+
+        # Third pass, write cut rasters
+        # blending the cutlines
+        for _, cut in sources:
+            temp = read_window(cut, block_bounds, dst_shape)
+
+            # For each band, average alpha values between
+            # destination raster and cut raster
+            for b in range(0, num_bands):
+                blended = temp[-1] / 255.0 * temp[b] + (1 - temp[-1] / 255.0) * dstarr[b]
+                np.copyto(dstarr[b], blended, casting='unsafe', where=temp[-1]!=0)
+
+        return dstarr
+
     # create destination file
-    with rasterio.open(output_orthophoto, "w", **profile) as dstrast:
-        dstrast.colorinterp = colorinterp
-        for idx, dst_window in dstrast.block_windows():
-            left, bottom, right, top = dstrast.window_bounds(dst_window)
+    try:
+        with rasterio.open(output_orthophoto, "w", NUM_THREADS=max_workers, **profile) as dstrast:
+            dstrast.colorinterp = colorinterp
+            windows = [w for _, w in dstrast.block_windows()]
 
-            blocksize = dst_window.width
-            dst_rows, dst_cols = (dst_window.height, dst_window.width)
-
-            # initialize array destined for the block
-            dst_count = first.count
-            dst_shape = (dst_count, dst_rows, dst_cols)
-
-            dstarr = np.zeros(dst_shape, dtype=dtype)
-
-            # First pass, write all rasters naively without blending
-            for src, _ in sources:
-                src_window = tuple(zip(rowcol(
-                        src.transform, left, top, op=round, precision=precision
-                    ), rowcol(
-                        src.transform, right, bottom, op=round, precision=precision
-                    )))
-
-                temp = np.zeros(dst_shape, dtype=dtype)
-                temp = src.read(
-                    out=temp, window=src_window, boundless=True, masked=False
-                )
-
-                # pixels without data yet are available to write
-                write_region = np.logical_and(
-                    (dstarr[-1] == 0), (temp[-1] != 0)  # 0 is nodata
-                )
-                np.copyto(dstarr, temp, where=write_region)
-
-                # check if dest has any nodata pixels available
-                if np.count_nonzero(dstarr[-1]) == blocksize:
-                    break
-
-            # Skip expensive blending operations if flag passed
-            if merge_skip_blending:
-                dstrast.write(dstarr, window=dst_window)
-                continue
-
-            # Second pass, write all feathered rasters
-            # blending the edges
-            for src, _ in sources:
-                src_window = tuple(zip(rowcol(
-                        src.transform, left, top, op=round, precision=precision
-                    ), rowcol(
-                        src.transform, right, bottom, op=round, precision=precision
-                    )))
-
-                temp = np.zeros(dst_shape, dtype=dtype)
-                temp = src.read(
-                    out=temp, window=src_window, boundless=True, masked=False
-                )
-
-                where = temp[-1] != 0
-                for b in range(0, num_bands):
-                    blended = temp[-1] / 255.0 * temp[b] + (1 - temp[-1] / 255.0) * dstarr[b]
-                    np.copyto(dstarr[b], blended, casting='unsafe', where=where)
-                dstarr[-1][where] = 255.0
-                
-                # check if dest has any nodata pixels available
-                if np.count_nonzero(dstarr[-1]) == blocksize:
-                    break
-
-            # Third pass, write cut rasters
-            # blending the cutlines
-            for _, cut in sources:
-                src_window = tuple(zip(rowcol(
-                        cut.transform, left, top, op=round, precision=precision
-                    ), rowcol(
-                        cut.transform, right, bottom, op=round, precision=precision
-                    )))
-
-                temp = np.zeros(dst_shape, dtype=dtype)
-                temp = cut.read(
-                    out=temp, window=src_window, boundless=True, masked=False
-                )
-
-                # For each band, average alpha values between
-                # destination raster and cut raster
-                for b in range(0, num_bands):
-                    blended = temp[-1] / 255.0 * temp[b] + (1 - temp[-1] / 255.0) * dstarr[b]
-                    np.copyto(dstarr[b], blended, casting='unsafe', where=temp[-1]!=0)
-
-            dstrast.write(dstarr, window=dst_window)
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                # A few blocks at a time, to limit the memory
+                step = max_workers * 4
+                for i in range(0, len(windows), step):
+                    batch = windows[i:i + step]
+                    for dst_window, dstarr in zip(batch, pool.map(merge_block, batch)):
+                        dstrast.write(dstarr, window=dst_window)
+    finally:
+        for src, cut in opened + sources:
+            src.close()
+            cut.close()
 
     return output_orthophoto

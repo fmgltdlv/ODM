@@ -129,10 +129,19 @@ def compute_cutline(orthophoto_file, crop_area_file, destination, max_concurrenc
             
             # Calculate route
             for a, b in points:
-                line_coords, cost = route_through_array(cost_map, (a[1], a[0]), (b[1], b[0]), fully_connected=True, geometric=True)
+                # Routes stay between the barriers next to them, no need to look further
+                if direction == 'vertical':
+                    row, col = 0, max(0, a[0] - line_hor_offset)
+                    cost_strip = cost_map[:, col:a[0] + line_hor_offset + 1]
+                else:
+                    row, col = max(0, a[1] - line_ver_offset), 0
+                    cost_strip = cost_map[row:a[1] + line_ver_offset + 1, :]
+
+                line_coords, cost = route_through_array(cost_strip, (a[1] - row, a[0] - col), (b[1] - row, b[0] - col), fully_connected=True, geometric=True)
 
                 # Convert to geographic
-                geo_line_coords = [f.xy(*c) for c in line_coords]
+                rows, cols = np.array(line_coords).T
+                geo_line_coords = list(zip(*f.xy(rows + row, cols + col)))
 
                 # Simplify
                 ls = LineString(geo_line_coords)

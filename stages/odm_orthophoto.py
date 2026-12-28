@@ -128,7 +128,8 @@ class ODMOrthoPhotoStage(types.ODM_Stage):
                     if submodel_run:
                         orthophoto.compute_mask_raster(tree.odm_orthophoto_tif, cutline_file, 
                                             os.path.join(tree.odm_orthophoto, "odm_orthophoto_cut.tif"),
-                                            blend_distance=20, only_max_coords_feature=True)
+                                            blend_distance=20, only_max_coords_feature=True,
+                                            max_concurrency=args.max_concurrency)
                     else:
                         log.ODM_INFO("Not a submodel run, skipping mask raster generation")
 
@@ -139,7 +140,8 @@ class ODMOrthoPhotoStage(types.ODM_Stage):
                 if args.orthophoto_cutline and submodel_run:
                     orthophoto.feather_raster(tree.odm_orthophoto_tif, 
                             os.path.join(tree.odm_orthophoto, "odm_orthophoto_feathered.tif"),
-                            blend_distance=20
+                            blend_distance=20,
+                            max_concurrency=args.max_concurrency
                         )
 
             else:
