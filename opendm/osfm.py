@@ -23,6 +23,7 @@ from opensfm.undistort import undistort_reconstruction_with_images
 from opensfm.dataset import DataSet, UndistortedDataSet
 from opensfm.types import Reconstruction
 from opendm.multispectral import get_photos_by_band
+from opendm.early_features import get_feature_process_size, use_early_features
 from opendm.gpu import has_popsift_and_can_handle_texsize, has_gpu
 from opensfm import multiview, exif
 
@@ -213,33 +214,11 @@ class OSFMContext:
             # Compute feature_process_size
             feature_process_size = 2048 # default
 
-            feature_quality_scale = {
-                'ultra': 1,
-                'high': 0.5,
-                'medium': 0.25,
-                'low': 0.125,
-                'lowest': 0.0675,
-            }
-
             max_dims = find_largest_photo_dims(photos)
 
             if max_dims is not None:
-                w, h = max_dims
-                max_dim = max(w, h)
-                log.ODM_INFO("Maximum photo dimensions: %spx" % str(max_dim))
-
-                lower_limit = 320
-                upper_limit = 4480
-                megapixels = (w * h) / 1e6
-                multiplier = 1
-                    
-                if megapixels < 2:
-                    multiplier = 2
-                elif megapixels > 42:
-                    multiplier = 0.5
-                
-                factor = min(1, feature_quality_scale[args.feature_quality] * multiplier)
-                feature_process_size = min(upper_limit, max(lower_limit, int(max_dim * factor)))
+                log.ODM_INFO("Maximum photo dimensions: %spx" % str(max(max_dims)))
+                feature_process_size = get_feature_process_size(max_dims, args.feature_quality)
                 log.ODM_INFO("Photo dimensions for feature extraction: %ipx" % feature_process_size)
             else:
                 log.ODM_WARNING("Cannot compute max image dimensions, going with defaults")
@@ -429,6 +408,12 @@ class OSFMContext:
         features_dir = self.path("features")
         
         if not io.dir_exists(features_dir) or rerun:
+            if not rerun:
+                try:
+                    use_early_features(self.opensfm_project_path)
+                except Exception as e:
+                    log.ODM_WARNING("Cannot use early features: %s" % str(e))
+
             try:
                 self.run('detect_features')
             except system.SubprocessException as e:
