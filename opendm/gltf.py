@@ -1,5 +1,6 @@
 import os
 import rasterio
+from concurrent.futures import ThreadPoolExecutor
 from rasterio.io import MemoryFile
 import warnings
 import numpy as np
@@ -11,6 +12,35 @@ from opendm import log
 warnings.filterwarnings("ignore", category=rasterio.errors.NotGeoreferencedWarning)
 
 
+def line_blocks(data):
+    """
+    Split the contents of an OBJ file in blocks of consecutive lines that
+    start with the same two characters
+
+    :return iterator of (first two characters, number of lines, block)
+    """
+    if not data:
+        return
+
+    chars = np.frombuffer(data, dtype=np.uint8)
+    starts = np.concatenate(([0], np.flatnonzero(chars == ord("\n")) + 1))
+    starts = starts[starts < len(data)]
+    kinds = chars[starts].astype(np.uint16) << 8
+    has_second = starts + 1 < len(data)
+    kinds[has_second] |= chars[starts[has_second] + 1]
+
+    first = np.concatenate(([0], np.flatnonzero(np.diff(kinds)) + 1))
+    last = np.append(first[1:], len(starts))
+    ends = np.append(starts, len(data))
+    for i, j in zip(first, last):
+        yield data[starts[i]:starts[i] + 2], int(j - i), data[starts[i]:ends[j]]
+
+def parse_numbers(text, rows, dtype):
+    numbers = np.array(text.split(), dtype=dtype)
+    if len(numbers) == 0 or len(numbers) % rows != 0:
+        raise ValueError("Cannot parse OBJ file")
+    return numbers.reshape(rows, -1)
+
 def load_obj(obj_path, _info=print):
     if not os.path.isfile(obj_path):
         raise IOError("Cannot open %s" % obj_path)
@@ -19,61 +49,65 @@ def load_obj(obj_path, _info=print):
     obj = {
         'materials': {},
     }
-    vertices = []
-    uvs = []
-    normals = []
-
+    values = {b"v ": [], b"vt": [], b"vn": []}
+    columns = {b"v ": 3, b"vt": 2, b"vn": 3}
     faces = {}
     current_material = "_"
 
-    with open(obj_path) as f:
-        _info("Loading %s" % obj_path)
+    _info("Loading %s" % obj_path)
+    with open(obj_path, "rb") as f:
+        data = f.read()
 
-        for line in f:
-            if line.startswith("mtllib "):
-                # Materials
-                mtl_file = "".join(line.split()[1:]).strip()
-                obj['materials'].update(load_mtl(mtl_file, obj_base_path, _info=_info))
-            elif line.startswith("v "):
-                # Vertices
-                vertices.append(list(map(float, line.split()[1:4])))
-            elif line.startswith("vt "):
-                # UVs
-                uvs.append(list(map(float, line.split()[1:3])))
-            elif line.startswith("vn "):
-                normals.append(list(map(float, line.split()[1:4])))
-            elif line.startswith("usemtl "):
-                mtl_name = "".join(line.split()[1:]).strip()
-                if not mtl_name in obj['materials']:
-                    raise Exception("%s material is missing" % mtl_name)
+    for kind, count, block in line_blocks(data):
+        if kind in values:
+            # Vertices, UVs, normals
+            block = parse_numbers(block.replace(kind, b" "), count, np.float64)
+            values[kind].append(block[:, :columns[kind]].astype(np.float32))
+        elif kind == b"f ":
+            block = parse_numbers(block.replace(b"f", b" ").replace(b"/", b" "), count, np.int64) - 1
+            if block.shape[1] == 9:
+                block = block[:, [0, 3, 6, 1, 4, 7, 2, 5, 8]]
+            elif block.shape[1] == 6:
+                block = block[:, [0, 2, 4, 1, 3, 5]]
+            else:
+                raise ValueError("Unsupported faces in %s" % obj_path)
+            faces.setdefault(current_material, []).append(block)
+        else:
+            for line in block.decode("utf-8").splitlines():
+                if line.startswith("mtllib "):
+                    # Materials
+                    mtl_file = "".join(line.split()[1:]).strip()
+                    obj['materials'].update(load_mtl(mtl_file, obj_base_path, _info=_info))
+                elif line.startswith("usemtl "):
+                    mtl_name = "".join(line.split()[1:]).strip()
+                    if not mtl_name in obj['materials']:
+                        raise Exception("%s material is missing" % mtl_name)
 
-                current_material = mtl_name
-            elif line.startswith("f "):
-                if current_material not in faces:
-                    faces[current_material] = []
-                
-                a,b,c = line.split()[1:]
+                    current_material = mtl_name
 
-                if a.count("/") == 2:
-                    av, at, an = map(int, a.split("/")[0:3])
-                    bv, bt, bn = map(int, b.split("/")[0:3])
-                    cv, ct, cn = map(int, c.split("/")[0:3])
+    def join(blocks):
+        return np.concatenate(blocks) if blocks else np.array([], dtype=np.float32)
 
-                    faces[current_material].append((av - 1, bv - 1, cv - 1, at - 1, bt - 1, ct - 1, an - 1, bn - 1, cn - 1)) 
-                else:
-                    av, at = map(int, a.split("/")[0:2])
-                    bv, bt = map(int, b.split("/")[0:2])
-                    cv, ct = map(int, c.split("/")[0:2])
-                    faces[current_material].append((av - 1, bv - 1, cv - 1, at - 1, bt - 1, ct - 1)) 
+    obj['vertices'] = join(values[b"v "])
+    obj['uvs'] = join(values[b"vt"])
+    obj['normals'] = join(values[b"vn"])
+    obj['faces'] = {m: np.concatenate(faces[m]) for m in faces}
 
-    obj['vertices'] = np.array(vertices, dtype=np.float32)
-    obj['uvs'] = np.array(uvs, dtype=np.float32)
-    obj['normals'] = np.array(normals, dtype=np.float32)
-    obj['faces'] = faces
-
-    obj['materials'] = convert_materials_to_jpeg(obj['materials'])
+    # 8 bit textures are converted while loading them
+    if any(not isinstance(m, bytes) for m in obj['materials'].values()):
+        obj['materials'] = convert_materials_to_jpeg(obj['materials'])
 
     return obj
+
+def image_to_jpeg(image):
+    with MemoryFile() as memfile:
+        bands, h, w = image.shape
+        bands = min(3, bands)
+        with memfile.open(driver='JPEG', jpeg_quality=90, count=bands, width=w, height=h, dtype=rasterio.dtypes.uint8) as dst:
+            for b in range(1, min(3, bands) + 1):
+                dst.write(image[b - 1], b)
+        memfile.seek(0)
+        return memfile.read()
 
 def convert_materials_to_jpeg(materials):
 
@@ -114,14 +148,7 @@ def convert_materials_to_jpeg(materials):
             image[image < 0] = 0
             image = image.astype(np.uint8)
 
-        with MemoryFile() as memfile:
-            bands, h, w = image.shape
-            bands = min(3, bands)
-            with memfile.open(driver='JPEG', jpeg_quality=90, count=bands, width=w, height=h, dtype=rasterio.dtypes.uint8) as dst:
-                for b in range(1, min(3, bands) + 1):
-                    dst.write(image[b - 1], b)
-            memfile.seek(0)
-            materials[mat] = memfile.read()
+        materials[mat] = image_to_jpeg(image)
 
     return materials
 
@@ -145,9 +172,23 @@ def load_mtl(mtl_file, obj_base_path, _info=print):
                     raise IOError("Cannot open %s" % map_kd)
                 
                 _info("Loading %s" % map_kd_filename)
-                with rasterio.open(map_kd, 'r') as src:
-                    mats[current_mtl] = src.read()
-    return mats
+                mats[current_mtl] = map_kd
+
+    def is_8bit(path):
+        with rasterio.open(path, 'r') as src:
+            return src.dtypes[0] == 'uint8'
+
+    # Other types need the range of all images before converting them
+    to_jpeg = all(map(is_8bit, mats.values()))
+
+    def read(path):
+        with rasterio.open(path, 'r') as src:
+            image = src.read()
+        return image_to_jpeg(image) if to_jpeg else image
+
+    # Reading and converting a few at a time, textures can be large
+    with ThreadPoolExecutor(4) as pool:
+        return dict(zip(mats, pool.map(read, mats.values())))
 
 def paddedBuffer(buf, boundary):
     r = len(buf) % boundary

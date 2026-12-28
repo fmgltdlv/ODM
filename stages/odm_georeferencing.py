@@ -13,6 +13,7 @@ from opendm import io
 from opendm import log
 from opendm import types
 from opendm import system
+from opendm import concurrency
 from opendm import context
 from opendm import location
 from opendm.cropper import Cropper
@@ -301,7 +302,8 @@ class ODMGeoreferencingStage(types.ODM_Stage):
                             log.ODM_WARNING("Cannot transform point cloud: %s" % str(e))
                             os.rename(unaligned_model, tree.odm_georeferencing_model_laz)
 
-                        # Align textured models
+                        # Align textured models, once they are not being read
+                        concurrency.wait_for_background_task(outputs, 'textured_model_glb')
                         def transform_textured_model(obj):
                             if os.path.isfile(obj):
                                 unaligned_obj = io.related_file_path(obj, postfix="_unaligned")

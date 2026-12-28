@@ -140,10 +140,18 @@ class ODMMvsTexStage(types.ODM_Stage):
                         log.ODM_INFO("Generating glTF Binary")
                         odm_textured_model_glb = os.path.join(r['out_dir'], tree.odm_textured_model_glb)
             
-                        try:
-                            obj2glb(odm_textured_model_obj, odm_textured_model_glb, rtc=reconstruction.get_proj_offset(), _info=log.ODM_INFO)
-                        except Exception as e:
-                            log.ODM_WARNING(str(e))
+                        def export_glb():
+                            try:
+                                obj2glb(odm_textured_model_obj, odm_textured_model_glb, rtc=reconstruction.get_proj_offset(), _info=log.ODM_INFO)
+                            except Exception as e:
+                                log.ODM_WARNING(str(e))
+
+                        if args.texturing_single_material:
+                            # The files it reads are replaced below
+                            export_glb()
+                        else:
+                            # Mostly uses a single core, don't make later stages wait for it
+                            concurrency.start_background_task(outputs, 'textured_model_glb', export_glb)
 
                     # Single material?
                     if args.texturing_single_material:
