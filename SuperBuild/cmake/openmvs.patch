@@ -434,7 +434,7 @@ index e824eae..69cfe90 100644
  	BasicPLY::Vertex vertex;
  	FOREACH(i, points) {
 diff --git a/libs/MVS/SceneDensify.cpp b/libs/MVS/SceneDensify.cpp
-index 4e4bcb4..5ca66e5 100644
+index 4e4bcb4..f75bfb1 100644
 --- a/libs/MVS/SceneDensify.cpp
 +++ b/libs/MVS/SceneDensify.cpp
 @@ -32,6 +32,8 @@
@@ -467,7 +467,7 @@ index 4e4bcb4..5ca66e5 100644
  			}
  			ASSERT(estimators.size() == threads.size()+1);
  			FOREACH(i, threads)
-@@ -1372,32 +1381,42 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+@@ -1372,32 +1381,48 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
  {
  	TD_TIMER_STARTD();
  
@@ -482,6 +482,12 @@ index 4e4bcb4..5ca66e5 100644
 -		inline Proj(uint32_t _idxPixel) : idxPixel(_idxPixel) {}
 -		inline Proj(const ImageRef& ir) : x(ir.x), y(ir.y) {}
 -		inline ImageRef GetCoord() const { return ImageRef(x,y); }
++	#ifdef DENSE_USE_OPENMP
++	// OpenCV lets OpenMP reduce the number of threads based on the load of the
++	// computer, and on Linux estimating the depth-maps right before counts as load
++	omp_set_dynamic(0);
++	#endif
++
 +	// neighbor depth that can be fused with, or invalidated by, a depth of the reference image
 +	struct Candidate {
 +		IIndex idxImage;
@@ -525,7 +531,7 @@ index 4e4bcb4..5ca66e5 100644
  	pointcloud.points.reserve(nPointsEstimate);
  	pointcloud.pointViews.reserve(nPointsEstimate);
  	pointcloud.pointWeights.reserve(nPointsEstimate);
-@@ -1432,7 +1451,7 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+@@ -1432,7 +1457,7 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
  		if (bEstimateNormal && depthData.normalMap.empty())
  			EstimateNormalMaps();
  		ASSERT(!depthData.images.empty() && !depthData.neighbors.empty());
@@ -534,7 +540,7 @@ index 4e4bcb4..5ca66e5 100644
  		#ifdef DENSE_USE_OPENMP
  		#pragma omp parallel for
  		for (int64_t i=0; i<(int64_t)depthData.neighbors.size(); ++i) {
-@@ -1468,108 +1487,185 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+@@ -1468,108 +1493,185 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
  			depthIdxs.memset((uint8_t)NO_ID);
  		}
  		const size_t nNumPointsPrev(pointcloud.points.size());
@@ -643,7 +649,7 @@ index 4e4bcb4..5ca66e5 100644
 +						const Image& imageDataB = scene.images[candidate.idxImage];
 +						const Point3f pt(imageDataB.camera.ProjectPointP3(ref.point));
 +						if (pt.z <= 0)
- 							continue;
++							continue;
 +						const ImageRef xB(ROUND2INT(pt.x/pt.z), ROUND2INT(pt.y/pt.z));
 +						if (!depthDataB.depthMap.isInside(xB))
 +							continue;
@@ -654,7 +660,7 @@ index 4e4bcb4..5ca66e5 100644
 +							continue;
 +						candidate.pIdxPoint = &arrDepthIdx[candidate.idxImage](xB).idx;
 +						if (*candidate.pIdxPoint != NO_ID)
-+							continue;
+ 							continue;
 +						candidate.bAgree = false;
 +						if (IsDepthSimilar(pt.z, candidate.depth, OPTDENSE::fDepthDiffThreshold)) {
 +							// check if normals agree
@@ -805,7 +811,7 @@ index 4e4bcb4..5ca66e5 100644
  		DEBUG_ULTIMATE("Depth-map for reference image %3u fused using %u depth-maps: %u new points, %u/%u cached images (%s)",
  			idxImage, depthData.images.size()-1, pointcloud.points.size()-nNumPointsPrev, numImageNeighborsInCache, numImagesInCache, TD_TIMER_GET_FMT().c_str());
  		progress.display(numDMapsFused);
-@@ -1587,33 +1683,6 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+@@ -1587,33 +1689,6 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
  		numDMapsFused, nDepths, pointcloud.points.size(), ROUND2INT((100.f*pointcloud.points.size())/nDepths),
  		static_cast<double>(totalNumImageNeighborsInCache) / numDMapsFused,
  		static_cast<double>(totalNumImagesInCache) / numDMapsFused, TD_TIMER_GET_FMT().c_str());
@@ -839,7 +845,20 @@ index 4e4bcb4..5ca66e5 100644
  } // FuseDepthMaps
  
  
-@@ -2496,19 +2565,12 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2481,6 +2556,12 @@ void Scene::PointCloudFilter(int thRemove)
+ {
+ 	TD_TIMER_STARTD();
+ 
++	#ifdef DENSE_USE_OPENMP
++	// OpenCV lets OpenMP reduce the number of threads based on the load of the
++	// computer, and on Linux estimating the depth-maps right before counts as load
++	omp_set_dynamic(0);
++	#endif
++
+ 	typedef TOctree<PointCloud::PointArr,PointCloud::Point::Type,3,uint32_t> Octree;
+ 	struct Collector {
+ 		typedef Octree::IDX_TYPE IDX;
+@@ -2496,19 +2577,12 @@ void Scene::PointCloudFilter(int thRemove)
  		PointCloud::Index idxPoint;
  		Real distance;
  		int weight;
@@ -863,7 +882,7 @@ index 4e4bcb4..5ca66e5 100644
  		inline void Init(PointCloud::Index _idxPoint, const PointCloud::Point& X, int _weight) {
  			const Real thMaxDepth(1.02f);
  			idxPoint =_idxPoint;
-@@ -2527,50 +2589,61 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2527,50 +2601,61 @@ void Scene::PointCloudFilter(int thRemove)
  			FOREACHRAWPTR(pIdx, idices, size) {
  				const PointCloud::Index idx(*pIdx);
  				if (coneIntersect.Classify(pointcloud.points[idx], dist) == VISIBLE && !IsDepthSimilar(distance, dist, thSimilar)) {
