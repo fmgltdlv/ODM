@@ -318,6 +318,20 @@ index 7784574a..fd629301 100644
      logger.info(
          "Matched {} pairs {} in {} seconds ({} seconds/pair).".format(
              len(pairs),
+diff --git a/opensfm/reconstruction.py b/opensfm/reconstruction.py
+index de3d49e7..03631b8b 100644
+--- a/opensfm/reconstruction.py
++++ b/opensfm/reconstruction.py
+@@ -99,6 +99,9 @@ def bundle_with_gcp_annealing(
+     to smoothly steer the reconstruction toward GCP constraints.
+     """
+     annealing_steps = config.get("gcp_annealing_steps", [1.0])
++    if not gcp:
++        # Only the weight of the GCPs changes, more passes would do the same again
++        annealing_steps = annealing_steps[-1:]
+     base_weight = config["gcp_global_weight"]
+     report = {}
+     for i, multiplier in enumerate(annealing_steps):
 diff --git a/opensfm/tracking.py b/opensfm/tracking.py
 index 08fbc082..d455059c 100644
 --- a/opensfm/tracking.py
