@@ -928,24 +928,18 @@ def gettempfilename(suffix):
     return tempfile.mktemp(suffix)
 
 
-def create_base_tile(tile_job_info, tile_detail, queue=None):
-    gdal.AllRegister()
-
+def render_base_tile(tile_job_info, tile_detail, ds, tilefilename=''):
+    """
+    Cut a tile of the highest zoom level out of the (warped) input, as a dataset in memory
+    """
     dataBandsCount = tile_job_info.nb_data_bands
-    output = tile_job_info.output_file_path
-    tileext = tile_job_info.tile_extension
     tilesize = tile_job_info.tile_size
     options = tile_job_info.options
 
     tilebands = dataBandsCount + 1
-    ds = gdal.Open(tile_job_info.src_file, gdal.GA_ReadOnly)
     mem_drv = gdal.GetDriverByName('MEM')
-    out_drv = gdal.GetDriverByName(tile_job_info.tile_driver)
     alphaband = ds.GetRasterBand(1).GetMaskBand()
 
-    tx = tile_detail.tx
-    ty = tile_detail.ty
-    tz = tile_detail.tz
     rx = tile_detail.rx
     ry = tile_detail.ry
     rxsize = tile_detail.rxsize
@@ -957,8 +951,6 @@ def create_base_tile(tile_job_info, tile_detail, queue=None):
     querysize = tile_detail.querysize
 
     # Tile dataset in memory
-    tilefilename = os.path.join(
-        output, str(tz), str(tx), "%s.%s" % (ty, tileext))
     dstile = mem_drv.Create('', tilesize, tilesize, tilebands)
 
     data = alpha = None
@@ -1002,10 +994,28 @@ def create_base_tile(tile_job_info, tile_detail, queue=None):
                                 tilefilename=tilefilename)
             del dsquery
 
+    return dstile
+
+
+def create_base_tile(tile_job_info, tile_detail, queue=None):
+    gdal.AllRegister()
+
+    output = tile_job_info.output_file_path
+    options = tile_job_info.options
+    tx = tile_detail.tx
+    ty = tile_detail.ty
+    tz = tile_detail.tz
+
+    tilefilename = os.path.join(
+        output, str(tz), str(tx), "%s.%s" % (ty, tile_job_info.tile_extension))
+    ds = gdal.Open(tile_job_info.src_file, gdal.GA_ReadOnly)
+    out_drv = gdal.GetDriverByName(tile_job_info.tile_driver)
+
+    dstile = render_base_tile(tile_job_info, tile_detail, ds, tilefilename)
+
     # Force freeing the memory to make sure the C++ destructor is called and the memory as well as
     # the file locks are released
     del ds
-    del data
 
     if options.resampling != 'antialias':
         # Write a copy of tile to png/jpg
@@ -1025,6 +1035,162 @@ def create_base_tile(tile_job_info, tile_detail, queue=None):
 
     if queue:
         queue.put("tile %s %s %s" % (tx, ty, tz))
+
+
+# Zoom levels that are built together, see create_tile_block. A block of 3 levels
+# has up to 16 tiles at its highest zoom level.
+BLOCK_LEVELS = 3
+
+# The input stays open between the blocks made by the same process
+block_input = {}
+
+
+def open_block_input(src_file):
+    if src_file not in block_input:
+        block_input.clear()
+        gdal.AllRegister()
+        # Each process has its own cache, by default up to 5% of the memory
+        gdal.SetCacheMax(min(gdal.GetCacheMax(), 256 * 1024 * 1024))
+        ds = gdal.Open(src_file, gdal.GA_ReadOnly)
+        if ds is None:
+            raise Exception("Cannot open %s" % src_file)
+        block_input[src_file] = ds
+    return block_input[src_file]
+
+
+def create_tile_block(job):
+    """
+    Create a tile and all the tiles below it, down to a certain zoom level. These do not
+    depend on the other blocks, and tiles are shrunk without reading them back from disk.
+    Returns the number of tiles written.
+    """
+    tile_job_info, top, bottom, tile_details = job
+    is_base = bottom == tile_job_info.tmaxz
+    size = tile_job_info.tile_size
+    tilebands = tile_job_info.nb_data_bands + 1
+    bands = list(range(1, tilebands + 1))
+    details = {(d.tx, d.ty): d for d in tile_details}
+    gdal.AllRegister()
+    mem_driver = gdal.GetDriverByName('MEM')
+    out_driver = gdal.GetDriverByName(tile_job_info.tile_driver)
+    written = 0
+
+    def filename(tz, tx, ty):
+        return os.path.join(tile_job_info.output_file_path, str(tz), str(tx),
+                            "%s.%s" % (ty, tile_job_info.tile_extension))
+
+    def write(dstile, tz, tx, ty):
+        path = filename(tz, tx, ty)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if out_driver.CreateCopy(path, dstile, strict=0) is None:
+            raise Exception("Cannot write %s: %s" % (path, gdal.GetLastErrorMsg()))
+
+    def build(tz, tx, ty):
+        nonlocal written
+
+        if tz == bottom:
+            if is_base:
+                if (tx, ty) not in details:
+                    return None
+                dstile = render_base_tile(tile_job_info, details[(tx, ty)],
+                                          open_block_input(tile_job_info.src_file))
+                write(dstile, tz, tx, ty)
+                written += 1
+                return dstile
+
+            # Made by a previous block
+            minx, miny, maxx, maxy = tile_job_info.tminmax[tz]
+            if tx < minx or tx > maxx or ty < miny or ty > maxy:
+                return None
+            return gdal.Open(filename(tz, tx, ty), gdal.GA_ReadOnly)
+
+        children = [(x, y, build(tz + 1, 2 * tx + x, 2 * ty + y)) for y in (0, 1) for x in (0, 1)]
+
+        minx, miny, maxx, maxy = tile_job_info.tminmax[tz]
+        if tx < minx or tx > maxx or ty < miny or ty > maxy:
+            return None
+
+        dsquery = mem_driver.Create('', 2 * size, 2 * size, tilebands)
+        dstile = mem_driver.Create('', size, size, tilebands)
+        for x, y, child in children:
+            if child is not None:
+                # Tiles are counted from the bottom
+                dsquery.WriteRaster(x * size, (1 - y) * size, size, size,
+                                    child.ReadRaster(0, 0, size, size), band_list=bands)
+        scale_query_to_tile(dsquery, dstile, tile_job_info.tile_driver, tile_job_info.options)
+        write(dstile, tz, tx, ty)
+        written += 1
+        return dstile
+
+    build(*top)
+    return written
+
+
+def list_tile_blocks(tile_job_info, tile_details):
+    """
+    Groups of blocks to pass to create_tile_block. The blocks of a group can be created in
+    any order, but only after the previous group.
+    """
+    groups = []
+    bottom = tile_job_info.tmaxz
+    is_base = True
+
+    while is_base or bottom > tile_job_info.tminz:
+        # The highest level of a group is the lowest level of the next one, which only reads it
+        top = max(bottom - (BLOCK_LEVELS - 1), tile_job_info.tminz)
+        blocks = {}
+        for tz in range(top, bottom + 1):
+            minx, miny, maxx, maxy = tile_job_info.tminmax[tz]
+            for ty in range(maxy, miny - 1, -1):
+                for tx in range(minx, maxx + 1):
+                    blocks.setdefault((top, tx >> (tz - top), ty >> (tz - top)), [])
+        if is_base:
+            for d in tile_details:
+                blocks[(top, d.tx >> (bottom - top), d.ty >> (bottom - top))].append(d)
+        groups.append([(tile_job_info, b, bottom, blocks[b]) for b in blocks])
+        bottom = top
+        is_base = False
+
+    return groups
+
+
+def tiling_in_blocks(input_file, output_folder, options):
+    """
+    Create all the tiles block by block. Makes the same tiles as creating one level after the
+    other, but uses all processes for every level and opens the input once per process.
+    """
+    nb_processes = options.nb_processes or 1
+    # Started before GDAL opens anything, since files cannot be shared with a forked process
+    pool = Pool(processes=nb_processes) if nb_processes > 1 else None
+
+    try:
+        gdal2tiles = GDAL2Tiles(input_file, output_folder, options)
+        gdal2tiles.open_input()
+        gdal2tiles.generate_metadata()
+        conf, tile_details = gdal2tiles.generate_base_tiles()
+
+        progress_bar = None
+        if not options.quiet:
+            tcount = 0
+            for tz in range(conf.tminz, conf.tmaxz + 1):
+                tminx, tminy, tmaxx, tmaxy = conf.tminmax[tz]
+                tcount += (1 + abs(tmaxx - tminx)) * (1 + abs(tmaxy - tminy))
+            progress_bar = ProgressBar(tcount)
+            progress_bar.start()
+
+        for blocks in list_tile_blocks(conf, tile_details):
+            results = pool.imap_unordered(create_tile_block, blocks) if pool else map(create_tile_block, blocks)
+            for written in results:
+                if progress_bar:
+                    progress_bar.log_progress(written)
+    finally:
+        # Also closes the input
+        if pool:
+            pool.terminate()
+            pool.join()
+        block_input.clear()
+
+    shutil.rmtree(os.path.dirname(conf.src_file), ignore_errors=True)
 
 
 def create_overview_tiles(tile_job_info, output_folder, options):
@@ -2937,7 +3103,13 @@ def main():
     input_file, output_folder, options = process_args(argv[1:])
     nb_processes = options.nb_processes or 1
 
-    if nb_processes == 1:
+    # The other modes need the tiles one by one
+    one_by_one = options.resume or options.kml or options.verbose or \
+        options.profile != 'mercator' or options.resampling == 'antialias'
+
+    if not one_by_one:
+        tiling_in_blocks(input_file, output_folder, options)
+    elif nb_processes == 1:
         single_threaded_tiling(input_file, output_folder, options)
     else:
         multi_threaded_tiling(input_file, output_folder, options)

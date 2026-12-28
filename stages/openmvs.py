@@ -26,13 +26,18 @@ class ODMOpenMVSStage(types.ODM_Stage):
 
         # check if reconstruction was done before
         if not io.file_exists(tree.openmvs_model) or self.rerun():
-            if self.rerun():
+            # Made during the opensfm stage of this run
+            openmvs_scene_file = os.path.join(tree.openmvs, "scene.mvs")
+            scene_exported = outputs.get('openmvs_scene_exported', False) and io.file_exists(openmvs_scene_file)
+
+            if self.rerun() and not scene_exported:
                 if io.dir_exists(tree.openmvs):
                     shutil.rmtree(tree.openmvs)
 
             # export reconstruction from opensfm
-            openmvs_scene_file = os.path.join(tree.openmvs, "scene.mvs")
-            if not io.file_exists(openmvs_scene_file) or self.rerun():
+            if scene_exported:
+                log.ODM_INFO("The OpenMVS scene is already exported")
+            elif not io.file_exists(openmvs_scene_file) or self.rerun():
                 octx.export_openmvs()
             else:
                 log.ODM_WARNING("Found existing %s" % openmvs_scene_file)

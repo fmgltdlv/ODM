@@ -13,11 +13,14 @@ from opendm import system
 from opendm import context
 from opendm import camera
 from opendm import location
+from opendm.concurrency import run_in_background
 from opendm.photo import find_largest_photo_dims, find_largest_photo
 from opensfm.large import metadataset
 from opensfm.large import tools
 from opensfm.actions import export_openmvs, export_geocoords, undistort
-from opensfm.dataset import DataSet
+from opensfm import io as opensfm_io
+from opensfm.undistort import undistort_reconstruction_with_images
+from opensfm.dataset import DataSet, UndistortedDataSet
 from opensfm.types import Reconstruction
 from opendm.multispectral import get_photos_by_band
 from opendm.gpu import has_popsift_and_can_handle_texsize, has_gpu
@@ -497,6 +500,54 @@ class OSFMContext:
         # Done here instead of running a program, which takes seconds to start
         log.ODM_INFO("Exporting scene to OpenMVS")
         export_openmvs.run_dataset(DataSet(self.opensfm_project_path), None)
+
+    def undistort_images(self, imageFilter=None):
+        """
+        Undistort the images only, not the reconstruction and the tracks
+        """
+        ds = DataSet(self.opensfm_project_path)
+
+        with ds.io_handler.open_rt(self.recon_file()) as f:
+            reconstructions = json.load(f)
+        if not reconstructions:
+            return
+
+        # Images do not depend on the points, and there are many of them
+        reconstructions[0]['points'] = {}
+        reconstruction = opensfm_io.reconstructions_from_json(reconstructions[:1])[0]
+
+        class ImagesOnly(UndistortedDataSet):
+            def save_undistorted_reconstruction(self, reconstruction):
+                pass
+
+            def save_undistorted_shot_ids(self, ushot_dict):
+                pass
+
+        udata = ImagesOnly(ds, self.path("undistorted"), io_handler=ds.io_handler)
+        undistort_reconstruction_with_images(None, reconstruction, ds, udata, imageFilter)
+
+    def undistort_and_export_openmvs(self, rerun=False, imageFilter=None):
+        """
+        Same as convert_and_undistort followed by export_openmvs, but the images are
+        undistorted while the rest, which uses a single core, is done by another process.
+        Not for datasets with masks: the scene lists the undistorted masks that exist.
+        """
+        log.ODM_INFO("Undistorting %s ..." % self.opensfm_project_path)
+        done_flag_file = self.path("undistorted", "nominal_done.txt")
+
+        def prepare():
+            self.run('undistort --reconstruction "reconstruction.json" --skip-images')
+            self.run('export_openmvs')
+
+        if not io.file_exists(done_flag_file) or rerun:
+            with run_in_background(prepare):
+                self.undistort_images(imageFilter)
+
+            self.touch(done_flag_file)
+            return True
+        else:
+            log.ODM_WARNING("Already undistorted (nominal)")
+            return False
 
     def convert_and_undistort(self, rerun=False, imageFilter=None, image_list=None, runId="nominal"):
         log.ODM_INFO("Undistorting %s ..." % self.opensfm_project_path)

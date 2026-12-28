@@ -91,11 +91,14 @@ class ODMDEMStage(types.ODM_Stage):
                     
                     add_raster_meta_tags(dem_geotiff_path, reconstruction, tree, embed_gcp_meta=not outputs['large'])
 
+                    make_tiles = None
                     if args.tiles:
-                        generate_dem_tiles(dem_geotiff_path, tree.path("%s_tiles" % product), args.max_concurrency, resolution)
-                    
+                        make_tiles = lambda: generate_dem_tiles(dem_geotiff_path, tree.path("%s_tiles" % product), args.max_concurrency, resolution)
+
                     if args.cog:
-                        convert_to_cogeo(dem_geotiff_path, max_workers=args.max_concurrency)
+                        convert_to_cogeo(dem_geotiff_path, max_workers=args.max_concurrency, side_task=make_tiles)
+                    elif make_tiles:
+                        make_tiles()
 
                     progress += 40
                     self.update_progress(progress)

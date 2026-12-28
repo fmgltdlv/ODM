@@ -237,7 +237,7 @@ index e39c0282..691e6439 100644
      num_proc = min(num_proc, len(args))
      if num_proc <= 1:
 diff --git a/opensfm/dataset.py b/opensfm/dataset.py
-index ae88572d..b33da0e2 100644
+index ae88572d..5131cf7a 100644
 --- a/opensfm/dataset.py
 +++ b/opensfm/dataset.py
 @@ -447,8 +447,9 @@ class DataSet(DataSetBase):
@@ -252,10 +252,33 @@ index ae88572d..b33da0e2 100644
  
      def _reference_lla_path(self) -> str:
          return os.path.join(self.data_path, "reference_lla.json")
+@@ -1665,8 +1666,9 @@ class UndistortedDataSet:
+         filename = os.path.join(self.data_path, "reconstruction.json")
+         self.io_handler.mkdir_p(self.data_path)
+         with self.io_handler.open_wt(filename) as fout:
+-            io.json_dump(io.reconstructions_to_json(
+-                reconstruction), fout, minify=True)
++            # json.dumps is an order of magnitude faster than json.dump
++            fout.write(io.json_dumps(io.reconstructions_to_json(
++                reconstruction), minify=True))
+ 
+ 
+ def invent_reference_from_gps_and_gcp(
 diff --git a/opensfm/io.py b/opensfm/io.py
-index b9d04fdf..1689e535 100644
+index b9d04fdf..cdf1e58e 100644
 --- a/opensfm/io.py
 +++ b/opensfm/io.py
+@@ -608,8 +608,8 @@ def point_to_json(point: pymap.Landmark) -> Dict[str, Any]:
+     Write a point to a json object
+     """
+     return {
+-        "color": list(point.color.astype(float)),
+-        "coordinates": list(point.coordinates),
++        "color": point.color.astype(float).tolist(),
++        "coordinates": point.coordinates.tolist(),
+     }
+ 
+ 
 @@ -1456,8 +1456,8 @@ def imwrite_rasterio(path: str, image: NDArray) -> None:
          'count': image.shape[2],
          'blockxsize': 512,

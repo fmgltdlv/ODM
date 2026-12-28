@@ -183,7 +183,14 @@ class ODMOpenSfMStage(types.ODM_Stage):
             # Only the report needs them, so this goes on during the next stages
             start_background_task(outputs, 'opensfm_stats', export_stats)
 
-        octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
+        # The dense cloud needs a scene file, which can be made while images are undistorted
+        prepare_openmvs = not reconstruction.multi_camera and not args.fast_orthophoto and \
+            not any(p.mask is not None for p in photos) and not os.path.isdir(tree.openmvs)
+
+        if prepare_openmvs:
+            outputs['openmvs_scene_exported'] = octx.undistort_and_export_openmvs(self.rerun(), undistort_callback)
+        else:
+            octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
 
         self.update_progress(95)
 
