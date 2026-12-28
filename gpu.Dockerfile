@@ -30,7 +30,7 @@ RUN mkdir -p /odm-runtime/SuperBuild /odm-runtime/scripts \
     && cp -a SuperBuild/install /odm-runtime/SuperBuild/ \
     && cp -a opendm stages contrib /odm-runtime/ \
     && cp run.py settings.yaml VERSION /odm-runtime/ \
-    && cp scripts/docker-entrypoint.sh scripts/smoke.py /odm-runtime/scripts/
+    && cp scripts/docker-entrypoint.sh scripts/smoke.py scripts/early_features.py /odm-runtime/scripts/
 
 FROM ubuntu:24.04 AS runtime
 
