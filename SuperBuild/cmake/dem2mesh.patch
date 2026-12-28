@@ -12,10 +12,16 @@ index 1049937..5c5062b 100644
      std::vector<std::vector<Triangle> *> triangles;
      std::vector<std::vector<Vertex> *> vertices;
 diff --git a/src/main.cpp b/src/main.cpp
-index 85f1a83..ebb8fa0 100644
+index 85f1a83..04339cd 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -468,8 +468,18 @@ int main(int argc, char **argv) {
+@@ -464,12 +464,23 @@ int main(int argc, char **argv) {
+         Simplify::allocate(MaxConcurrency.value);
+         omp_set_num_threads(MaxConcurrency.value);
+ 
+-        int rasterDataBlocks = std::min(MaxConcurrency.value, numBlocks);
++        // Indexed by thread, and any thread can pick up any block
++        int rasterDataBlocks = MaxConcurrency.value;
          logWriter("Allocating %d raster data blocks of %d bytes\n", rasterDataBlocks, sizeof(float) * (blockSizeX + 1));
          float *rasterData = new float[rasterDataBlocks * (blockSizeX + 1)];
  
@@ -36,7 +42,7 @@ index 85f1a83..ebb8fa0 100644
  
          // If there's a nodata value, we need to perform a first pass
          // on the raster by checking for nodata values, as some blocks
-@@ -480,66 +490,22 @@ int main(int argc, char **argv) {
+@@ -480,66 +491,22 @@ int main(int argc, char **argv) {
          memset(emptyTable, false, subX * subY);
  
          if (hasNoData){
@@ -111,7 +117,7 @@ index 85f1a83..ebb8fa0 100644
                  for (int y = 0; y < blockSizeY + blockYPad; y++){
                      if (band->RasterIO( GF_Read, xOffset, yOffset + y, blockSizeX + blockXPad, 1,
                                          rasterData + t * (blockSizeX + 1), blockSizeX + blockXPad, 1, GDT_Float32, 0, 0 ) == CE_Failure){
-@@ -547,81 +513,130 @@ int main(int argc, char **argv) {
+@@ -547,81 +514,130 @@ int main(int argc, char **argv) {
                          exit(EXIT_FAILURE);
                      }
                      for (int x = 0; x < blockSizeX + blockXPad; x++){
