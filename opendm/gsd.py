@@ -87,9 +87,13 @@ def cap_resolution(resolution, reconstruction_json, gsd_error_estimate = 0.1, gs
     if gsd is not None:
         gsd = gsd * (1 - gsd_error_estimate) * gsd_scaling
         if gsd > resolution or ignore_resolution:
-            log.ODM_WARNING('Maximum resolution set to {} * (GSD - {}%) '
-                            '({:.2f} cm / pixel, requested resolution was {:.2f} cm / pixel)'
-                            .format(gsd_scaling, gsd_error_estimate * 100, gsd, resolution))
+            message = ('Resolution' if ignore_resolution else 'Maximum resolution') + ' set to {} * (GSD - {}%) ' \
+                      '({:.2f} cm / pixel, requested resolution was {:.2f} cm / pixel)' \
+                      .format(gsd_scaling, gsd_error_estimate * 100, gsd, resolution)
+            if ignore_resolution:
+                log.ODM_INFO(message)
+            else:
+                log.ODM_WARNING(message)
             return gsd
         else:
             return resolution

@@ -19,6 +19,7 @@ rerun_stages = {
     'align': 'odm_georeferencing',
     'auto_boundary': 'odm_filterpoints',
     'auto_boundary_distance': 'odm_filterpoints',
+    'best_resolution': 'opensfm',
     'bg_removal': 'dataset',
     'boundary': 'odm_filterpoints',
     'build_overviews': 'odm_orthophoto',
@@ -722,6 +723,15 @@ def config(argv=None, parser=None):
                         help=('Orthophoto resolution in cm / pixel. Note that this value is capped by a ground sampling distance (GSD) estimate.'
                               'Default: %(default)s'))
 
+    parser.add_argument('--best-resolution',
+                        action=StoreTrue,
+                        nargs=0,
+                        default=False,
+                        help='Generate the orthophoto at the best resolution that the images support, based on the ground sampling distance (GSD) estimate. '
+                             'The value of --orthophoto-resolution is only used if the GSD cannot be estimated. '
+                             'Cannot be used together with --ignore-gsd. '
+                             'Default: %(default)s')
+
     parser.add_argument('--orthophoto-no-tiled',
                         action=StoreTrue,
                         nargs=0,
@@ -991,6 +1001,10 @@ def config(argv=None, parser=None):
     if args.dtm and not args.pc_classify:
       log.ODM_INFO("DTM is turned on, automatically turning on point cloud classification")
       args.pc_classify = True
+
+    if args.best_resolution and args.ignore_gsd:
+      log.ODM_ERROR('--best-resolution uses the GSD, so it cannot be used together with --ignore-gsd. Remove one of the two.')
+      sys.exit(1)
 
     if args.skip_3dmodel and args.use_3dmesh:
       log.ODM_WARNING('--skip-3dmodel is set, but so is --use-3dmesh. --skip-3dmodel will be ignored.')

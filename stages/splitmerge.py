@@ -1,6 +1,7 @@
 import os
 import sys
 import shutil
+import rasterio
 from opendm import log
 from opendm.osfm import OSFMContext, get_submodel_argv, get_submodel_paths, get_all_submodel_paths
 from opendm import types
@@ -267,7 +268,13 @@ class ODMMergeStage(types.ODM_Stage):
 
                         orthophoto_vars = orthophoto.get_orthophoto_vars(args)
                         orthophoto.merge(all_orthos_and_ortho_cuts, tree.odm_orthophoto_tif, orthophoto_vars, args.merge_skip_blending)
-                        orthophoto.post_orthophoto_steps(args, merged_bounds_file, tree.odm_orthophoto_tif, tree.orthophoto_tiles, args.orthophoto_resolution,
+
+                        resolution = args.orthophoto_resolution
+                        if args.best_resolution:
+                            # Only known from the result, as it was estimated for each submodel
+                            with rasterio.open(tree.odm_orthophoto_tif) as f:
+                                resolution = f.res[0] * 100
+                        orthophoto.post_orthophoto_steps(args, merged_bounds_file, tree.odm_orthophoto_tif, tree.orthophoto_tiles, resolution,
                             reconstruction, tree, False)
                     elif len(all_orthos_and_ortho_cuts) == 1:
                         # Simply copy

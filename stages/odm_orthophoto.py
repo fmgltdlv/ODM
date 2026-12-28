@@ -31,7 +31,7 @@ class ODMOrthoPhotoStage(types.ODM_Stage):
 
             resolution = gsd.cap_resolution(args.orthophoto_resolution, tree.opensfm_reconstruction,
                                             ignore_gsd=args.ignore_gsd,
-                                            ignore_resolution=(not reconstruction.is_georeferenced()) and args.ignore_gsd,
+                                            ignore_resolution=args.best_resolution or ((not reconstruction.is_georeferenced()) and args.ignore_gsd),
                                             has_gcp=reconstruction.has_gcp())
 
             # odm_orthophoto definitions
