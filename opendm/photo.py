@@ -13,7 +13,6 @@ import xmltodict as x2d
 from opendm import get_image_size
 from xml.parsers.expat import ExpatError
 from opensfm.sensors import sensor_data
-from opensfm.geo import ecef_from_lla
 
 projections = ['perspective', 'fisheye', 'fisheye_opencv', 'brown', 'dual', 'equirectangular', 'spherical']
 
@@ -93,6 +92,28 @@ class GPSRefMock:
     def __init__(self, ref):
         self.values = [ref]
 
+
+def ypr_to_matrix(yaw, pitch, roll):
+    """Rotation from the body (forward, right, down) to the north, east, down axes. Angles are in degrees"""
+    y, p, r = math.radians(yaw), math.radians(pitch), math.radians(roll)
+    return np.array([[math.cos(y) * math.cos(p), math.cos(y) * math.sin(p) * math.sin(r) - math.sin(y) * math.cos(r), math.cos(y) * math.sin(p) * math.cos(r) + math.sin(y) * math.sin(r)],
+                     [math.sin(y) * math.cos(p), math.sin(y) * math.sin(p) * math.sin(r) + math.cos(y) * math.cos(r), math.sin(y) * math.sin(p) * math.cos(r) - math.cos(y) * math.sin(r)],
+                     [-math.sin(p), math.cos(p) * math.sin(r), math.cos(p) * math.cos(r)]])
+
+def gimbal_to_nadir_ypr(yaw, pitch, roll):
+    """
+    Convert gimbal angles (pitch is -90 when the camera looks down) to angles that are all 0
+    when the camera looks down with the top of the image pointing north.
+
+    Adding 90 to the pitch is not enough: looking down, a gimbal can report a
+    roll of 180 along with a yaw that is off by 180, which is the same orientation.
+    """
+    m = ypr_to_matrix(yaw, pitch, roll).dot(np.array([[0, 0, 1],
+                                                      [0, 1, 0],
+                                                      [-1, 0, 0]]))
+    return (math.degrees(math.atan2(m[1][0], m[0][0])),
+            math.degrees(math.asin(max(-1.0, min(1.0, -m[2][0])))),
+            math.degrees(math.atan2(m[2][1], m[2][2])))
 
 class ODM_Photo:
     """ODMPhoto - a class for ODMPhotos"""
@@ -462,7 +483,7 @@ class ODM_Photo:
                             self.camera_projection = camera_projection
 
                     # OPK
-                    self.set_attr_from_xmp_tag('yaw', xtags, ['@drone-dji:FlightYawDegree', '@Camera:Yaw', 'Camera:Yaw'], float)
+                    self.set_attr_from_xmp_tag('yaw', xtags, ['@drone-dji:GimbalYawDegree', '@drone-dji:FlightYawDegree', '@Camera:Yaw', 'Camera:Yaw'], float)
                     self.set_attr_from_xmp_tag('pitch', xtags, ['@drone-dji:GimbalPitchDegree', '@Camera:Pitch', 'Camera:Pitch'], float)
                     self.set_attr_from_xmp_tag('roll', xtags, ['@drone-dji:GimbalRollDegree', '@Camera:Roll', 'Camera:Roll'], float)
 
@@ -475,7 +496,7 @@ class ODM_Photo:
                     # Roll: 0 (assuming gimbal)
                     if self.has_ypr():
                         if self.camera_make.lower() in ['dji', 'hasselblad']:
-                            self.pitch = 90 + self.pitch
+                            self.yaw, self.pitch, self.roll = gimbal_to_nadir_ypr(self.yaw, self.pitch, self.roll)
                     
                         if self.camera_make.lower() == 'sensefly':
                             self.roll *= -1
@@ -918,18 +939,13 @@ class ODM_Photo:
     
     def compute_opk(self):
         if self.has_ypr() and self.has_geo():
-            y, p, r = math.radians(self.yaw), math.radians(self.pitch), math.radians(self.roll)
-
             # Ref: New Calibration and Computing Method for Direct 
             # Georeferencing of Image and Scanner Data Using the 
             # Position and Angular Data of an Hybrid Inertial Navigation System 
             # by Manfred Bäumker
 
             # YPR rotation matrix
-            cnb = np.array([[ math.cos(y) * math.cos(p), math.cos(y) * math.sin(p) * math.sin(r) - math.sin(y) * math.cos(r), math.cos(y) * math.sin(p) * math.cos(r) + math.sin(y) * math.sin(r)],
-                            [ math.sin(y) * math.cos(p), math.sin(y) * math.sin(p) * math.sin(r) + math.cos(y) * math.cos(r), math.sin(y) * math.sin(p) * math.cos(r) - math.cos(y) * math.sin(r)],
-                            [ -math.sin(p), math.cos(p) * math.sin(r), math.cos(p) * math.cos(r)],
-                           ])
+            cnb = ypr_to_matrix(self.yaw, self.pitch, self.roll)
 
             # Convert between image and body coordinates
             # Top of image pixels point to flying direction
@@ -942,22 +958,9 @@ class ODM_Photo:
                             [1, 0, 0],
                             [0, 0, -1]])
             
-            delta = 1e-7
-            
-            alt = self.altitude if self.altitude is not None else 0.0
-            p1 = np.array(ecef_from_lla(self.latitude + delta, self.longitude, alt))
-            p2 = np.array(ecef_from_lla(self.latitude - delta, self.longitude, alt))
-            xnp = p1 - p2
-            m = np.linalg.norm(xnp)
-            
-            if m == 0:
-                log.ODM_WARNING("Cannot compute OPK angles, divider = 0")
-                return
-            
-            # Unit vector pointing north
-            xnp /= m
-
-            znp = np.array([0, 0, -1]).T
+            # OPK angles are relative to the local axes (x: east, y: north, z: up)
+            xnp = np.array([0, 1, 0])
+            znp = np.array([0, 0, -1])
             ynp = np.cross(znp, xnp)
 
             cen = np.array([xnp, ynp, znp]).T
