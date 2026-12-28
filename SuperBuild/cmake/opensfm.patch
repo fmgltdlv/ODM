@@ -237,10 +237,20 @@ index e39c0282..691e6439 100644
      num_proc = min(num_proc, len(args))
      if num_proc <= 1:
 diff --git a/opensfm/dataset.py b/opensfm/dataset.py
-index ae88572d..5131cf7a 100644
+index ae88572d..cd30ea4d 100644
 --- a/opensfm/dataset.py
 +++ b/opensfm/dataset.py
-@@ -447,8 +447,9 @@ class DataSet(DataSetBase):
+@@ -382,7 +382,8 @@ class DataSet(DataSetBase):
+         self.io_handler.mkdir_p(self._matches_path())
+ 
+         with BytesIO() as buffer:
+-            with gzip.GzipFile(fileobj=buffer, mode="w") as fzip:
++            # The default level is about 50 times slower, for almost the same size
++            with gzip.GzipFile(fileobj=buffer, mode="w", compresslevel=1) as fzip:
+                 pickle.dump(matches, fzip)
+             with self.io_handler.open_wb(self._matches_file(image)) as fw:
+                 fw.write(buffer.getvalue())
+@@ -447,8 +448,9 @@ class DataSet(DataSetBase):
          minify: bool = False,
      ) -> None:
          with self.io_handler.open_wt(self._reconstruction_file(filename)) as fout:
@@ -252,7 +262,7 @@ index ae88572d..5131cf7a 100644
  
      def _reference_lla_path(self) -> str:
          return os.path.join(self.data_path, "reference_lla.json")
-@@ -1665,8 +1666,9 @@ class UndistortedDataSet:
+@@ -1665,8 +1667,9 @@ class UndistortedDataSet:
          filename = os.path.join(self.data_path, "reconstruction.json")
          self.io_handler.mkdir_p(self.data_path)
          with self.io_handler.open_wt(filename) as fout:
