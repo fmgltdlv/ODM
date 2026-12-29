@@ -9,6 +9,7 @@ from opendm import system
 from opendm import context
 from opendm import gsd
 from opendm import point_cloud
+from opendm import reconstruction_json
 from opendm import types
 from opendm.utils import get_depthmap_resolution
 from opendm.osfm import OSFMContext
@@ -55,6 +56,7 @@ class ODMOpenSfMStage(types.ODM_Stage):
             log.ODM_INFO("Stopping OpenSfM early because we found: %s" % octx.path("split_merge_stop_at_reconstruction.txt"))
             self.next_stage = None
             cleanup_disk_space()
+            reconstruction_json.clear()
             return
 
         self.update_progress(75)

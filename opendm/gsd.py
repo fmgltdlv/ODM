@@ -1,11 +1,14 @@
 import os
-import json
 import numpy as np
 import math
 from functools import lru_cache
 from opendm import log
+from opendm import reconstruction_json as recon_json
 from opendm.shots import get_origin, has_gps
 from scipy import spatial
+
+# Average GSDs already computed, several stages need the same one
+_average_gsds = {}
 
 def rounded_gsd(reconstruction_json, default_value=None, ndigits=0, ignore_gsd=False):
     """
@@ -113,10 +116,11 @@ def opensfm_reconstruction_average_gsd(reconstruction_json, use_all_shots=False)
     if not os.path.isfile(reconstruction_json):
         raise IOError(reconstruction_json + " does not exist.")
 
-    with open(reconstruction_json) as f:
-        data = json.load(f)
+    key = (recon_json.signature(reconstruction_json), use_all_shots)
+    if key in _average_gsds:
+        return _average_gsds[key]
 
-    reconstruction = data[0]
+    reconstruction = recon_json.load(reconstruction_json)[0]
     points = np.array([reconstruction['points'][pointId]['coordinates'] for pointId in reconstruction['points']])
     tdpoints = points.copy()
     tdpoints[:,2] = 0
@@ -149,7 +153,8 @@ def opensfm_reconstruction_average_gsd(reconstruction_json, use_all_shots=False)
         mean = np.mean(gsds)
         if mean < 0:
             log.ODM_WARNING("Negative GSD estimated, this might indicate a flipped Z-axis.")
-        return abs(mean)
+        _average_gsds[key] = abs(mean)
+        return _average_gsds[key]
     
     return None
 

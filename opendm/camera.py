@@ -1,31 +1,25 @@
-import os, json
+import os
 from opendm import log
+from opendm import reconstruction_json
 
 def get_cameras_from_opensfm(reconstruction_file):
     """
     Extract the cameras from OpenSfM's reconstruction.json
     """
     if os.path.exists(reconstruction_file):
-        with open(reconstruction_file, 'r') as fin:
-            reconstructions = json.loads(fin.read())
-            
-            result = {}
-            for recon in reconstructions:
-                if 'cameras' in recon:
-                    for camera_id in recon['cameras']:
-                        # Strip "v2" from OpenSfM camera IDs
-                        new_camera_id = camera_id
-                        if new_camera_id.startswith("v2 "):
-                            new_camera_id = new_camera_id[3:]
+        result = {}
+        for recon in reconstruction_json.load(reconstruction_file):
+            if 'cameras' in recon:
+                for camera_id in recon['cameras']:
+                    # Strip "v2" from OpenSfM camera IDs
+                    new_camera_id = camera_id
+                    if new_camera_id.startswith("v2 "):
+                        new_camera_id = new_camera_id[3:]
 
-                        result[new_camera_id] = recon['cameras'][camera_id]
-                        
-                        # Remove "_prior" keys
-                        keys = list(result[new_camera_id].keys())
-                        for k in keys:
-                            if k.endswith('_prior'):
-                                result[new_camera_id].pop(k)
-            return result
+                    # Remove "_prior" keys
+                    result[new_camera_id] = {k: v for k, v in recon['cameras'][camera_id].items()
+                                             if not k.endswith('_prior')}
+        return result
     else:
         raise RuntimeError("%s does not exist." % reconstruction_file)
 

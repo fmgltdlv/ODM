@@ -13,11 +13,12 @@ from opendm import system
 from opendm import context
 from opendm import camera
 from opendm import location
+from opendm import reconstruction_json
 from opendm.concurrency import run_in_background
 from opendm.photo import find_largest_photo_dims, find_largest_photo
 from opensfm.large import metadataset
 from opensfm.large import tools
-from opensfm.actions import export_openmvs, export_geocoords, undistort
+from opensfm.actions import export_openmvs, undistort
 from opensfm import io as opensfm_io
 from opensfm.undistort import undistort_reconstruction_with_images
 from opensfm.dataset import DataSet, UndistortedDataSet
@@ -25,7 +26,7 @@ from opensfm.types import Reconstruction
 from opendm.multispectral import get_photos_by_band
 from opendm.early_features import get_feature_process_size, use_early_features
 from opendm.gpu import has_popsift_and_can_handle_texsize, has_gpu
-from opensfm import multiview, exif
+from opensfm import multiview, exif, geo
 
 class OSFMContext:
     def __init__(self, opensfm_project_path):
@@ -92,9 +93,8 @@ class OSFMContext:
 
     def check_merge_partial_reconstructions(self):
         if self.reconstructed():
-            with open(self.recon_file()) as f:
-                if len(json.load(f)) < 2:
-                    return
+            if len(reconstruction_json.load(self.recon_file(), keep=True)) < 2:
+                return
 
             data = DataSet(self.opensfm_project_path)
             reconstructions = data.load_reconstruction()
@@ -474,12 +474,37 @@ class OSFMContext:
             log.ODM_INFO("Already extracted cameras")
     
     def export_geocoords(self, proj4, offset_x, offset_y):
-        # Done here instead of running a program, which takes seconds to start
+        """
+        Same as OpenSfM's export_geocoords --reconstruction, but the points are
+        transformed all at once instead of one by one
+        """
         log.ODM_INFO("Exporting reconstruction to %s (offset: %s, %s)" % (proj4, offset_x, offset_y))
-        export_geocoords.run_dataset(DataSet(self.opensfm_project_path), proj4,
-                                     transformation=False, image_positions=False,
-                                     reconstruction=True, dense=False, output=None,
-                                     offset=(offset_x, offset_y))
+        data = DataSet(self.opensfm_project_path)
+        transformation = geo.get_proj_transform_matrix(
+            data.load_reference(), geo.construct_proj_transformer(proj4, inverse=True))
+        transformation[0, 3] -= offset_x
+        transformation[1, 3] -= offset_y
+
+        output = []
+        for original in reconstruction_json.load(self.recon_file(), keep=True):
+            # Everything but the points, there are few of them
+            reconstruction = opensfm_io.reconstruction_from_json({**original, 'points': {}})
+            geo.transform_reconstruction_with_matrix(reconstruction, transformation)
+            result = opensfm_io.reconstruction_to_json(reconstruction)
+
+            points = original.get('points', {})
+            coordinates = np.array([p['coordinates'] for p in points.values()], dtype=float).reshape(-1, 3)
+            coordinates = coordinates.dot(transformation[:3, :3].T) + transformation[:3, 3]
+            result['points'] = {
+                point_id: {'color': point['color'], 'coordinates': xyz}
+                for (point_id, point), xyz in zip(points.items(), coordinates.tolist())
+            }
+            output.append(result)
+
+        output_file = self.path("reconstruction.geocoords.json")
+        with data.io_handler.open_wt(output_file) as f:
+            f.write(opensfm_io.json_dumps(output, minify=True))
+        reconstruction_json.store(output_file, output)
 
     def export_openmvs(self):
         # Done here instead of running a program, which takes seconds to start
@@ -492,14 +517,14 @@ class OSFMContext:
         """
         ds = DataSet(self.opensfm_project_path)
 
-        with ds.io_handler.open_rt(self.recon_file()) as f:
-            reconstructions = json.load(f)
+        reconstructions = reconstruction_json.load(self.recon_file())
+        reconstruction_json.clear()
         if not reconstructions:
             return
 
         # Images do not depend on the points, and there are many of them
-        reconstructions[0]['points'] = {}
-        reconstruction = opensfm_io.reconstructions_from_json(reconstructions[:1])[0]
+        reconstruction = opensfm_io.reconstruction_from_json({**reconstructions[0], 'points': {}})
+        del reconstructions
 
         class ImagesOnly(UndistortedDataSet):
             def save_undistorted_reconstruction(self, reconstruction):
@@ -536,6 +561,7 @@ class OSFMContext:
 
     def convert_and_undistort(self, rerun=False, imageFilter=None, image_list=None, runId="nominal"):
         log.ODM_INFO("Undistorting %s ..." % self.opensfm_project_path)
+        reconstruction_json.clear()
         done_flag_file = self.path("undistorted", "%s_done.txt" % runId)
 
         if not io.file_exists(done_flag_file) or rerun:
