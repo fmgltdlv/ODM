@@ -12,10 +12,20 @@ index 1049937..5c5062b 100644
      std::vector<std::vector<Triangle> *> triangles;
      std::vector<std::vector<Vertex> *> vertices;
 diff --git a/src/main.cpp b/src/main.cpp
-index 85f1a83..04339cd 100644
+index 85f1a83..c161545 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -464,12 +464,23 @@ int main(int argc, char **argv) {
+@@ -211,7 +211,8 @@ void saveFinal(const std::string &filename, int thread, float edgeSwapThreshold)
+ 
+         try{
+             JMesh::init();
+-            Triangulation tin;
++            // Not deleted, as it takes a while and the program is about to end
++            Triangulation &tin = *new Triangulation();
+ 
+             unsigned long nv = Simplify::vertices[thread]->size();
+ 
+@@ -464,12 +465,23 @@ int main(int argc, char **argv) {
          Simplify::allocate(MaxConcurrency.value);
          omp_set_num_threads(MaxConcurrency.value);
  
@@ -42,7 +52,7 @@ index 85f1a83..04339cd 100644
  
          // If there's a nodata value, we need to perform a first pass
          // on the raster by checking for nodata values, as some blocks
-@@ -480,66 +491,22 @@ int main(int argc, char **argv) {
+@@ -480,66 +492,22 @@ int main(int argc, char **argv) {
          memset(emptyTable, false, subX * subY);
  
          if (hasNoData){
@@ -117,7 +127,7 @@ index 85f1a83..04339cd 100644
                  for (int y = 0; y < blockSizeY + blockYPad; y++){
                      if (band->RasterIO( GF_Read, xOffset, yOffset + y, blockSizeX + blockXPad, 1,
                                          rasterData + t * (blockSizeX + 1), blockSizeX + blockXPad, 1, GDT_Float32, 0, 0 ) == CE_Failure){
-@@ -547,81 +514,130 @@ int main(int argc, char **argv) {
+@@ -547,81 +515,138 @@ int main(int argc, char **argv) {
                          exit(EXIT_FAILURE);
                      }
                      for (int x = 0; x < blockSizeX + blockXPad; x++){
@@ -303,8 +313,137 @@ index 85f1a83..04339cd 100644
              }
          }
  
++        // The blocks take a lot of memory, and releasing it takes a while
++        #pragma omp parallel for
++        for (int t = 0; t < MaxConcurrency.value; t++){
++            std::vector<Simplify::Vertex>().swap(*Simplify::vertices[t]);
++            std::vector<Simplify::Triangle>().swap(*Simplify::triangles[t]);
++            std::vector<Simplify::Ref>().swap(*Simplify::refs[t]);
++        }
++
          delete[] rasterData;
 +        for (GDALDataset *reader : readers) if (reader != nullptr) GDALClose(reader);
          GDALClose(dataset);
  
          if (numBlocks > 1){
+diff --git a/vendor/jmeshlib/src/MESH_STRUCTURE/checkAndRepair.cpp b/vendor/jmeshlib/src/MESH_STRUCTURE/checkAndRepair.cpp
+index 09d0efc..f8eefbd 100644
+--- a/vendor/jmeshlib/src/MESH_STRUCTURE/checkAndRepair.cpp
++++ b/vendor/jmeshlib/src/MESH_STRUCTURE/checkAndRepair.cpp
+@@ -29,6 +29,8 @@
+ #include "jqsort.h"
+ #include <stdlib.h>
+ #include <string.h>
++#include <stdexcept>
++#include <vector>
+ 
+ 
+ ////////////// Performs some checks and attempts to fix possible errors or degeneracies //////////////
+@@ -132,6 +134,15 @@ const char *Triangulation::checkConnectivity()
+ //
+ ////////////////////////////////////////////////////////////////////
+ 
++// True if the edge is not reached by turning around the vertex
++static bool isNonManifold(const Edge *e, const Vertex *v)
++{
++ List *ve = v->VE();
++ const bool found = ve->containsNode(e) != NULL;
++ delete(ve);
++ return !found;
++}
++
+ int Triangulation::duplicateNonManifoldVertices()
+ {
+  Vertex *v;
+@@ -140,8 +151,22 @@ int Triangulation::duplicateNonManifoldVertices()
+  List *ve;
+  int dv = 0;
+ 
+- FOREACHEDGE(e, n)
++ // Very few edges need a change, and looking for them can use all the cores.
++ // A change never affects the edges that do not need one.
++ std::vector<Edge *> edges;
++ edges.reserve(E.numels());
++ FOREACHEDGE(e, n) edges.push_back(e);
++ std::vector<char> check1(edges.size()), check2(edges.size());
++ #pragma omp parallel for
++ for (long long i = 0; i < (long long)edges.size(); i++)
++ {
++  check1[i] = isNonManifold(edges[i], edges[i]->v1);
++  check2[i] = isNonManifold(edges[i], edges[i]->v2);
++ }
++
++ for (size_t i = 0; i < edges.size(); i++) if (check1[i])
+  {
++  e = edges[i];
+   ve = e->v1->VE();
+   if (ve->containsNode(e) == NULL)
+   {
+@@ -153,8 +178,9 @@ int Triangulation::duplicateNonManifoldVertices()
+   }
+   delete(ve);
+  }
+- FOREACHEDGE(e, n)
++ for (size_t i = 0; i < edges.size(); i++) if (check2[i])
+  {
++  e = edges[i];
+   ve = e->v2->VE();
+   if (ve->containsNode(e) == NULL)
+   {
+@@ -327,6 +353,28 @@ int Triangulation::removeDuplicatedTriangles()
+ 
+ //////// Flip or collapse edges to eliminate degenerate triangles /////////
+ 
++// Degenerate triangles, in the order of the list
++static std::vector<Triangle *> findDegenerateTriangles(const List &T)
++{
++ std::vector<Triangle *> triangles, degenerate;
++ triangles.reserve(T.numels());
++ for (Node *n = T.head(); n != NULL; n = n->next()) triangles.push_back((Triangle *)n->data);
++
++ std::vector<char> flags(triangles.size());
++ int failed = 0;
++ #pragma omp parallel for reduction(+:failed)
++ for (long long i = 0; i < (long long)triangles.size(); i++)
++ {
++  // Exceptions cannot leave the loop
++  try { flags[i] = triangles[i]->isDegenerate(); }
++  catch (const std::runtime_error &) { failed++; }
++ }
++ if (failed) throw std::runtime_error("One or both vectors are null");
++
++ for (size_t i = 0; i < triangles.size(); i++) if (flags[i]) degenerate.push_back(triangles[i]);
++ return degenerate;
++}
++
+ int Triangulation::removeDegenerateTriangles()
+ {
+  Triangle *t;
+@@ -339,8 +387,8 @@ int i=0;
+  {
+   collapses = swaps = 0;
+ 
+-  FOREACHTRIANGLE(t, n) if (t->isDegenerate())
+-   {MARK_VISIT2(t); todo.appendHead(t);}
++  for (Triangle *d : findDegenerateTriangles(T))
++   {MARK_VISIT2(d); todo.appendHead(d);}
+ 
+   while (todo.numels())
+   {
+@@ -391,12 +439,13 @@ i++;
+   tcs += collapses; tcs += swaps;
+  } while (collapses+swaps);
+ 
+- degn=0;
+- FOREACHTRIANGLE(t, n) if (t->isDegenerate()) degn++;
++ const std::vector<Triangle *> remaining = findDegenerateTriangles(T);
++ degn = (int)remaining.size();
+ 
+  if (degn)
+  {
+-  FOREACHTRIANGLE(t, n) if (t->isDegenerate()) MARK_VISIT(t); else UNMARK_VISIT(t);
++  FOREACHTRIANGLE(t, n) UNMARK_VISIT(t);
++  for (Triangle *d : remaining) MARK_VISIT(d);
+ //  JMesh::warning("removeDegenerateTriangles: %d degeneracies couldn't be removed.\n",degn);
+ //  JMesh::warning("removeDegenerateTriangles: and have been selected.\n");
+   return -tcs;
