@@ -78,18 +78,68 @@ index 6554b32..9ec890d 100644
  	void put_element(const void*);
  	void put_other_elements();
 diff --git a/libs/MVS/DepthMap.cpp b/libs/MVS/DepthMap.cpp
-index ff297e2..e20f2ec 100644
+index ff297e2..5470beb 100644
 --- a/libs/MVS/DepthMap.cpp
 +++ b/libs/MVS/DepthMap.cpp
-@@ -115,6 +115,7 @@ DEFVAR_OPTDENSE_uint32(nEstimationIters, "Estimation Iters", "Number of patch-ma
+@@ -115,6 +115,9 @@ DEFVAR_OPTDENSE_uint32(nEstimationIters, "Estimation Iters", "Number of patch-ma
  DEFVAR_OPTDENSE_uint32(nEstimationGeometricIters, "Estimation Geometric Iters", "Number of geometric consistent patch-match iterations (0 - disabled)", "2")
  MDEFVAR_OPTDENSE_float(fEstimationGeometricWeight, "Estimation Geometric Weight", "pairwise geometric consistency cost weight", "0.1")
  MDEFVAR_OPTDENSE_uint32(nRandomIters, "Random Iters", "Number of iterations for random assignment per pixel", "6")
 +MDEFVAR_OPTDENSE_uint32(nSkipSettled, "Skip Settled", "do not refine pixels that the previous iteration could not improve (0 - disabled, 1 - only with a good score, 2 - all)", "0")
++MDEFVAR_OPTDENSE_uint32(nDepthMapsCover, "Depth Maps Cover", "estimate only the depth-maps needed to see every part of the scene this many times (0 - disabled)", "0")
++MDEFVAR_OPTDENSE_uint32(nDepthMapsNeighbors, "Depth Maps Neighbors", "when estimating only some depth-maps, minimum number of best neighbors of each that have a depth-map too, needed to check and fuse them", "2")
  MDEFVAR_OPTDENSE_uint32(nRandomMaxScale, "Random Max Scale", "Maximum number of iterations to skip during random assignment", "2")
  MDEFVAR_OPTDENSE_float(fRandomDepthRatio, "Random Depth Ratio", "Depth range ratio of the current estimate for random plane assignment", "0.003", "0.004")
  MDEFVAR_OPTDENSE_float(fRandomAngle1Range, "Random Angle1 Range", "Angle 1 range for random plane assignment (degrees)", "16.0", "20.0")
-@@ -733,6 +734,7 @@ void DepthEstimator::ProcessPixel(IDX idx)
+@@ -446,6 +449,11 @@ DepthEstimator::DepthEstimator(
+ 	#endif
+ {
+ 	ASSERT(_depthData0.images.size() >= 1);
++	// only some of the views can be checked for geometric consistency
++	for (const DepthData::ViewData& image: images)
++		nMissingDepthMaps += image.depthMap.empty();
++	if (nMissingDepthMaps == images.size())
++		nMissingDepthMaps = 0;
+ }
+ 
+ // center a patch of given size on the segment
+@@ -585,6 +593,12 @@ float DepthEstimator::ScorePixelImage(const DepthData::ViewData& image1, Depth d
+ 			}
+ 		}
+ 		score += OPTDENSE::fEstimationGeometricWeight * consistency;
++		sumConsistency += consistency;
++		++numConsistency;
++	} else if (nMissingDepthMaps > 0) {
++		// same penalty as the average of the views with a depth-map,
++		// else the views without one would look better only for not being checked
++		score += OPTDENSE::fEstimationGeometricWeight * (numConsistency > 0 ? sumConsistency / numConsistency : 4.f);
+ 	}
+ 	// apply depth prior weight based on patch textureless
+ 	if (!lowResDepthMap.empty()) {
+@@ -606,8 +620,20 @@ float DepthEstimator::ScorePixel(Depth depth, const Normal& normal)
+ 	ASSERT(depth > 0 && normal.dot(Cast<float>(X0)) <= 0);
+ 	// compute score for this pixel as seen in each view
+ 	ASSERT(scores.size() == images.size());
+-	FOREACH(idxView, images)
+-		scores[idxView] = ScorePixelImage(images[idxView], depth, normal);
++	sumConsistency = 0;
++	numConsistency = 0;
++	if (nMissingDepthMaps > 0) {
++		// the views with a depth-map first, the others need their consistency
++		FOREACH(idxView, images)
++			if (!images[idxView].depthMap.empty())
++				scores[idxView] = ScorePixelImage(images[idxView], depth, normal);
++		FOREACH(idxView, images)
++			if (images[idxView].depthMap.empty())
++				scores[idxView] = ScorePixelImage(images[idxView], depth, normal);
++	} else {
++		FOREACH(idxView, images)
++			scores[idxView] = ScorePixelImage(images[idxView], depth, normal);
++	}
+ 	#if DENSE_AGGNCC == DENSE_AGGNCC_NTH
+ 	// set score as the nth element
+ 	return scores.GetNth(idxScore);
+@@ -733,6 +759,7 @@ void DepthEstimator::ProcessPixel(IDX idx)
  	Normal& normal = normalMap0(x0);
  	const Normal viewDir(Cast<float>(X0));
  	ASSERT(depth > 0 && normal.dot(viewDir) <= 0);
@@ -97,7 +147,7 @@ index ff297e2..e20f2ec 100644
  	#if DENSE_REFINE == DENSE_REFINE_ITER
  	// check if any of the neighbor estimates are better then the current estimate
  	#if DENSE_SMOOTHNESS != DENSE_SMOOTHNESS_NA
-@@ -761,6 +763,13 @@ void DepthEstimator::ProcessPixel(IDX idx)
+@@ -761,6 +788,13 @@ void DepthEstimator::ProcessPixel(IDX idx)
  			normal = neighbor.normal;
  		}
  	}
@@ -111,7 +161,7 @@ index ff297e2..e20f2ec 100644
  	// try random values around the current estimate in order to refine it
  	unsigned idxScaleRange(0);
  	RefineIters:
-@@ -782,6 +791,8 @@ void DepthEstimator::ProcessPixel(IDX idx)
+@@ -782,6 +816,8 @@ void DepthEstimator::ProcessPixel(IDX idx)
  				conf = nconf;
  				depth = ndepth;
  				normal = nnormal;
@@ -120,7 +170,7 @@ index ff297e2..e20f2ec 100644
  				if (conf < thConfRand)
  					goto RefineIters;
  			}
-@@ -811,6 +822,8 @@ void DepthEstimator::ProcessPixel(IDX idx)
+@@ -811,6 +847,8 @@ void DepthEstimator::ProcessPixel(IDX idx)
  			depth = ndepth;
  			normal = nnormal;
  			p = np;
@@ -130,21 +180,26 @@ index ff297e2..e20f2ec 100644
  		}
  	}
 diff --git a/libs/MVS/DepthMap.h b/libs/MVS/DepthMap.h
-index bb1b37f..b632208 100644
+index bb1b37f..ef932d1 100644
 --- a/libs/MVS/DepthMap.h
 +++ b/libs/MVS/DepthMap.h
-@@ -140,6 +140,7 @@ extern unsigned nEstimationIters;
+@@ -140,6 +140,9 @@ extern unsigned nEstimationIters;
  extern unsigned nEstimationGeometricIters;
  extern float fEstimationGeometricWeight;
  extern unsigned nRandomIters;
 +extern unsigned nSkipSettled;
++extern unsigned nDepthMapsCover;
++extern unsigned nDepthMapsNeighbors;
  extern unsigned nRandomMaxScale;
  extern float fRandomDepthRatio;
  extern float fRandomAngle1Range;
-@@ -365,6 +366,7 @@ struct MVS_API DepthEstimator {
+@@ -365,6 +368,10 @@ struct MVS_API DepthEstimator {
  	WeightMap& weightMap0;
  	#endif
  	DepthMap lowResDepthMap;
++	unsigned nMissingDepthMaps = 0; // views without a depth-map, when others have one
++	float sumConsistency = 0; // geometric consistency of the views scored so far for this depth
++	unsigned numConsistency = 0;
 +	Image8U* settledMap = NULL; // pixels that the previous iteration could not improve (optional)
  
  	const unsigned nIteration; // current PatchMatch iteration
@@ -434,19 +489,122 @@ index e824eae..69cfe90 100644
  	BasicPLY::Vertex vertex;
  	FOREACH(i, points) {
 diff --git a/libs/MVS/SceneDensify.cpp b/libs/MVS/SceneDensify.cpp
-index 4e4bcb4..f75bfb1 100644
+index 4e4bcb4..8a27aec 100644
 --- a/libs/MVS/SceneDensify.cpp
 +++ b/libs/MVS/SceneDensify.cpp
-@@ -32,6 +32,8 @@
+@@ -32,6 +32,9 @@
  #include "Common.h"
  #include "Scene.h"
  #include "SceneDensify.h"
 +#include <atomic>
++#include <queue>
 +#include <vector>
  #include "PatchMatchCUDA.h"
  #include "DMapCache.h"
  
-@@ -620,6 +622,11 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
+@@ -170,6 +173,90 @@ bool DepthMapsData::SelectViews(DepthData& depthData)
+ } // SelectViews
+ /*----------------------------------------------------------------*/
+ 
++// true if the point projects inside the image
++static inline bool IsPointInImage(const Image& image, const PointCloud::Point& X, Point2f& x)
++{
++	const Point3 camX(image.camera.TransformPointW2C(Cast<REAL>(X)));
++	if (camX.z <= 0)
++		return false;
++	x = Cast<float>(image.camera.TransformPointC2I(camX));
++	return x.x >= 0 && x.y >= 0 && x.x < (float)image.width && x.y < (float)image.height;
++}
++
++// keep only the images whose depth-maps are needed to see
++// every part of the scene nDepthMapsCover times
++void DepthMapsData::SelectDepthMaps(IIndexArr& images) const
++{
++	images.Sort();
++	const size_t nMaxPoints((size_t)images.size()*2000);
++	const float fMinGain(0.02f); // ratio of the points of an image that need its depth-map
++	const size_t nPoints(scene.pointcloud.points.size());
++	const size_t nStep(MAXF((size_t)1, nPoints/MAXF(nMaxPoints, (size_t)1)));
++	// find the points inside each image
++	std::vector<std::vector<uint32_t>> seen(images.size());
++	#ifdef DENSE_USE_OPENMP
++	#pragma omp parallel for schedule(dynamic)
++	#endif
++	for (int_t i=0; i<(int_t)images.size(); ++i) {
++		const Image& image = scene.images[images[(IIndex)i]];
++		Point2f x;
++		for (size_t p=0; p*nStep<nPoints; ++p)
++			if (IsPointInImage(image, scene.pointcloud.points[p*nStep], x))
++				seen[i].push_back((uint32_t)p);
++	}
++	// add the image that helps the most until all the others help too little;
++	// the gains can only decrease, so only the best one needs to be up to date
++	std::vector<uint32_t> covered(nPoints/nStep+1, 0);
++	std::priority_queue<std::pair<size_t,IIndex>> queue;
++	FOREACH(i, images)
++		queue.emplace(seen[i].size(), i);
++	IIndexArr selected;
++	while (!queue.empty()) {
++		const IIndex i(queue.top().second);
++		queue.pop();
++		size_t gain(0);
++		for (uint32_t p: seen[i])
++			gain += covered[p] < OPTDENSE::nDepthMapsCover;
++		if (seen[i].empty() || gain <= fMinGain*seen[i].size())
++			continue;
++		if (!queue.empty() && gain < queue.top().first) {
++			queue.emplace(gain, i);
++			continue;
++		}
++		for (uint32_t p: seen[i])
++			++covered[p];
++		selected.push_back(images[i]);
++	}
++	if (selected.size() < 2)
++		return;
++	// make sure the depth-maps can be checked and fused with those of their best neighbors
++	BoolArr available(scene.images.size()), used(scene.images.size());
++	available.Memset(0);
++	used.Memset(0);
++	for (IIndex ID: images)
++		available[ID] = true;
++	for (IIndex ID: selected)
++		used[ID] = true;
++	for (IIndex i=0; i<selected.size(); ++i) {
++		const ViewScoreArr& neighbors = arrDepthData[selected[i]].neighbors;
++		const IIndex nBest(OPTDENSE::nNumViews ? MINF(neighbors.size(), (IIndex)OPTDENSE::nNumViews) : neighbors.size());
++		unsigned nUsed(0);
++		for (IIndex n=0; n<nBest; ++n)
++			nUsed += used[neighbors[n].ID];
++		for (IIndex n=0; n<nBest && nUsed<OPTDENSE::nDepthMapsNeighbors; ++n) {
++			const IIndex ID(neighbors[n].ID);
++			if (used[ID] || !available[ID])
++				continue;
++			used[ID] = true;
++			selected.push_back(ID);
++			++nUsed;
++		}
++	}
++	selected.Sort();
++	images.Swap(selected);
++} // SelectDepthMaps
++/*----------------------------------------------------------------*/
++
+ // select target image for the reference image (the first image in "images"),
+ // initialize images data, and initialize depth-map and normal-map;
+ // if idxNeighbor is not NO_ID, only the reference image and the given neighbor are initialized;
+@@ -254,7 +341,9 @@ bool DepthMapsData::InitViews(DepthData& depthData, IIndex idxNeighbor, IIndex n
+ 	// initialize views
+ 	for (IIndex i=1; i<depthData.images.size(); ) {
+ 		DepthData::ViewData& view = depthData.images[i];
+-		if (loadDepthMaps > 0) {
++		// the neighbors whose depth-map is not estimated on purpose are still compared,
++		// only without checking the geometric consistency with them
++		if (loadDepthMaps > 0 && !(OPTDENSE::nDepthMapsCover > 0 && !File::access(ComposeDepthFilePath(view.GetID(), "dmap")))) {
+ 			// load known depth-map
+ 			String imageFileName;
+ 			IIndexArr IDs;
+@@ -620,6 +709,11 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
  		}
  
  		// run propagation and random refinement cycles on the reference data
@@ -458,7 +616,7 @@ index 4e4bcb4..f75bfb1 100644
  		for (unsigned iter=iterBegin; iter<iterEnd; ++iter) {
  			// create working threads
  			idxPixel = -1;
-@@ -633,6 +640,8 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
+@@ -633,6 +727,8 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
  					#endif
  					coords);
  				estimators.Last().lowResDepthMap = currentSizeResDepthMap;
@@ -467,7 +625,7 @@ index 4e4bcb4..f75bfb1 100644
  			}
  			ASSERT(estimators.size() == threads.size()+1);
  			FOREACH(i, threads)
-@@ -1372,32 +1381,48 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+@@ -1372,32 +1468,48 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
  {
  	TD_TIMER_STARTD();
  
@@ -531,7 +689,7 @@ index 4e4bcb4..f75bfb1 100644
  	pointcloud.points.reserve(nPointsEstimate);
  	pointcloud.pointViews.reserve(nPointsEstimate);
  	pointcloud.pointWeights.reserve(nPointsEstimate);
-@@ -1432,7 +1457,7 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+@@ -1432,7 +1544,7 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
  		if (bEstimateNormal && depthData.normalMap.empty())
  			EstimateNormalMaps();
  		ASSERT(!depthData.images.empty() && !depthData.neighbors.empty());
@@ -540,7 +698,7 @@ index 4e4bcb4..f75bfb1 100644
  		#ifdef DENSE_USE_OPENMP
  		#pragma omp parallel for
  		for (int64_t i=0; i<(int64_t)depthData.neighbors.size(); ++i) {
-@@ -1468,108 +1493,185 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+@@ -1468,108 +1580,185 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
  			depthIdxs.memset((uint8_t)NO_ID);
  		}
  		const size_t nNumPointsPrev(pointcloud.points.size());
@@ -645,7 +803,7 @@ index 4e4bcb4..f75bfb1 100644
 +						candidate.idxImage = neighbor.ID;
 +						DepthData& depthDataB = arrDepthData[candidate.idxImage];
 +						if (depthDataB.IsEmpty() || arrDepthIdx[candidate.idxImage].empty())
-+							continue;
+ 							continue;
 +						const Image& imageDataB = scene.images[candidate.idxImage];
 +						const Point3f pt(imageDataB.camera.ProjectPointP3(ref.point));
 +						if (pt.z <= 0)
@@ -660,7 +818,7 @@ index 4e4bcb4..f75bfb1 100644
 +							continue;
 +						candidate.pIdxPoint = &arrDepthIdx[candidate.idxImage](xB).idx;
 +						if (*candidate.pIdxPoint != NO_ID)
- 							continue;
++							continue;
 +						candidate.bAgree = false;
 +						if (IsDepthSimilar(pt.z, candidate.depth, OPTDENSE::fDepthDiffThreshold)) {
 +							// check if normals agree
@@ -811,7 +969,7 @@ index 4e4bcb4..f75bfb1 100644
  		DEBUG_ULTIMATE("Depth-map for reference image %3u fused using %u depth-maps: %u new points, %u/%u cached images (%s)",
  			idxImage, depthData.images.size()-1, pointcloud.points.size()-nNumPointsPrev, numImageNeighborsInCache, numImagesInCache, TD_TIMER_GET_FMT().c_str());
  		progress.display(numDMapsFused);
-@@ -1587,33 +1689,6 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
+@@ -1587,33 +1776,6 @@ void DepthMapsData::FuseDepthMaps(PointCloud& pointcloud, bool bEstimateColor, b
  		numDMapsFused, nDepths, pointcloud.points.size(), ROUND2INT((100.f*pointcloud.points.size())/nDepths),
  		static_cast<double>(totalNumImageNeighborsInCache) / numDMapsFused,
  		static_cast<double>(totalNumImagesInCache) / numDMapsFused, TD_TIMER_GET_FMT().c_str());
@@ -845,7 +1003,26 @@ index 4e4bcb4..f75bfb1 100644
  } // FuseDepthMaps
  
  
-@@ -2481,6 +2556,12 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2096,6 +2258,18 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
+ 			data.images.RemoveAt(idx);
+ 		}
+ 		ASSERT(!data.images.IsEmpty());
++		#ifdef _USE_CUDA
++		if (OPTDENSE::nDepthMapsCover > 0 && SEACAVE::CUDA::desiredDeviceID >= -1) {
++			// PatchMatch needs the depth-maps of all the neighbors on the GPU
++			VERBOSE("warning: estimating all depth-maps, as the GPU is used");
++			OPTDENSE::nDepthMapsCover = 0;
++		}
++		#endif
++		if (OPTDENSE::nDepthMapsCover > 0) {
++			const IIndex nImages(data.images.size());
++			data.depthMaps.SelectDepthMaps(data.images);
++			VERBOSE("Estimating %u of %u depth-maps", data.images.size(), nImages);
++		}
+ 		VERBOSE("Selecting images for dense reconstruction completed: %d images (%s)", data.images.GetSize(), TD_TIMER_GET_FMT().c_str());
+ 	}
+ 	}
+@@ -2481,6 +2655,12 @@ void Scene::PointCloudFilter(int thRemove)
  {
  	TD_TIMER_STARTD();
  
@@ -858,7 +1035,7 @@ index 4e4bcb4..f75bfb1 100644
  	typedef TOctree<PointCloud::PointArr,PointCloud::Point::Type,3,uint32_t> Octree;
  	struct Collector {
  		typedef Octree::IDX_TYPE IDX;
-@@ -2496,19 +2577,12 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2496,19 +2676,12 @@ void Scene::PointCloudFilter(int thRemove)
  		PointCloud::Index idxPoint;
  		Real distance;
  		int weight;
@@ -882,7 +1059,7 @@ index 4e4bcb4..f75bfb1 100644
  		inline void Init(PointCloud::Index _idxPoint, const PointCloud::Point& X, int _weight) {
  			const Real thMaxDepth(1.02f);
  			idxPoint =_idxPoint;
-@@ -2527,50 +2601,61 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2527,50 +2700,61 @@ void Scene::PointCloudFilter(int thRemove)
  			FOREACHRAWPTR(pIdx, idices, size) {
  				const PointCloud::Index idx(*pIdx);
  				if (coneIntersect.Classify(pointcloud.points[idx], dist) == VISIBLE && !IsDepthSimilar(distance, dist, thSimilar)) {
@@ -961,3 +1138,15 @@ index 4e4bcb4..f75bfb1 100644
  	progress.close();
  
  	#if TD_VERBOSE != TD_VERBOSE_OFF
+diff --git a/libs/MVS/SceneDensify.h b/libs/MVS/SceneDensify.h
+index 72473ad..7cae175 100644
+--- a/libs/MVS/SceneDensify.h
++++ b/libs/MVS/SceneDensify.h
+@@ -58,6 +58,7 @@ public:
+ 	~DepthMapsData();
+ 
+ 	bool SelectViews(DepthData& depthData);
++	void SelectDepthMaps(IIndexArr& images) const;
+ 	bool InitViews(DepthData& depthData, IIndex idxNeighbor, IIndex numNeighbors, bool loadImages, int loadDepthMaps);
+ 	bool InitDepthMap(DepthData& depthData);
+ 	bool EstimateDepthMap(IIndex idxImage, int nGeometricIter);

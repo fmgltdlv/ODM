@@ -78,6 +78,7 @@ rerun_stages = {
     'pc_crop_to_roi': 'openmvs',
     'pc_skip_geometric': 'openmvs',
     'pc_depth_tries': 'openmvs',
+    'pc_depth_maps_cover': 'openmvs',
     'primary_band': 'dataset',
     'project_path': None,
     'radiometric_calibration': 'opensfm',
@@ -574,6 +575,18 @@ def config(argv=None, parser=None):
                         help='Number of random depths to try for each pixel, in each pass over a depthmap. '
                              'Lower is faster, but the point cloud gets noisier, mostly around trees and edges. '
                              'Higher is slower and slightly more accurate. Only used when processing on the CPU. '
+                             'Default: %(default)s')
+
+    parser.add_argument('--pc-depth-maps-cover',
+                        metavar='<positive integer>',
+                        action=StoreValue,
+                        type=int,
+                        default=0,
+                        help='Compute only the depthmaps needed to see every part of the area this many times, instead of one for each image. '
+                             'All the images are still compared and used for textures. It is much faster when the images overlap a lot: '
+                             'try 3, or 4 and 6 to compute more of them. The point cloud has fewer points and less accurate heights, '
+                             'which can also move parts of the orthophoto by a few pixels: do not use it for precise measurements. '
+                             'Only used when processing on the CPU. Set to 0 to compute them all. '
                              'Default: %(default)s')
 
     parser.add_argument('--smrf-scalar',

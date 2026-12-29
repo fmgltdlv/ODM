@@ -113,17 +113,22 @@ class ODMOpenMVSStage(types.ODM_Stage):
             if masks:
                 extra_config.append("--ignore-mask-label 0")
 
-            with open(densify_ini_file, 'w+') as f:
-                f.write("Optimize = 7\nMin Views Filter = 1\n")
-                # OpenMVS defaults to 6 random tries per pixel. Fewer tries take much less time on
-                # the CPU. On 204 photos, the heights with 2 and 3 tries differ as much as those of
-                # two runs with 3. On 77 photos, 96.6% (2), 96.8% (3) and 96.9% (6) of the pixels
-                # match a run with 12.
-                # Only the CPU code uses it, so it does not depend on has_gpu(), which
-                # can be true with a build or a computer that ends up using the CPU.
-                f.write("Random Iters = %s\n" % max(1, args.pc_depth_tries))
-                # Do not refine pixels with a good score that the previous iteration could not improve
-                f.write("Skip Settled = 1\n")
+            # The sub-scenes need the depthmaps of all the images
+            def write_densify_ini(depth_maps_cover):
+                with open(densify_ini_file, 'w+') as f:
+                    f.write("Optimize = 7\nMin Views Filter = 1\n")
+                    # OpenMVS defaults to 6 random tries per pixel. Fewer tries take much less time on
+                    # the CPU. On 204 photos, the heights with 2 and 3 tries differ as much as those of
+                    # two runs with 3. On 77 photos, 96.6% (2), 96.8% (3) and 96.9% (6) of the pixels
+                    # match a run with 12.
+                    # Only the CPU code uses it, so it does not depend on has_gpu(), which
+                    # can be true with a build or a computer that ends up using the CPU.
+                    f.write("Random Iters = %s\n" % max(1, args.pc_depth_tries))
+                    # Do not refine pixels with a good score that the previous iteration could not improve
+                    f.write("Skip Settled = 1\n")
+                    f.write("Depth Maps Cover = %s\n" % max(0, depth_maps_cover))
+
+            write_densify_ini(0 if pc_tile else args.pc_depth_maps_cover)
 
             # Written once fusion is done, before the points are filtered
             scene_dense_ply = os.path.join(tree.openmvs, 'scene_dense.ply')
@@ -157,6 +162,7 @@ class ODMOpenMVSStage(types.ODM_Stage):
                     log.ODM_WARNING("OpenMVS ran out of memory, we're going to turn on tiling to see if we can process this.")
                     pc_tile = True
                     config.append("--fusion-mode 1")
+                    write_densify_ini(0)
                     run_densify()
                 else:
                     raise e
