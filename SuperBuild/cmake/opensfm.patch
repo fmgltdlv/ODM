@@ -288,11 +288,154 @@ index ae88572d..cd30ea4d 100644
  
  
  def invent_reference_from_gps_and_gcp(
+diff --git a/opensfm/features.py b/opensfm/features.py
+index aaa551c5..53e495fb 100644
+--- a/opensfm/features.py
++++ b/opensfm/features.py
+@@ -359,6 +359,73 @@ def _in_mask(point: NDArray, width: int, height: int, mask: NDArray) -> bool:
+     return mask[int(v), int(u)] != 0
+ 
+ 
++# How many times the threshold had to be reduced for the last image. Only used to
++# decide where to start searching: it changes the speed, not the features.
++_sift_last_reductions: int = 0
++
++
++def _reduce_sift_threshold(threshold: float) -> float:
++    return (threshold * 2) / 3
++
++
++def _sift_one_pass(
++    image: NDArray, config: Dict[str, Any], features_count: int, nfeatures: int
++) -> Optional[Tuple[List[Any], NDArray]]:
++    """Find in one search the features that repeated searches with lower and lower
++    thresholds would find.
++
++    A search with a low threshold finds the points of all the higher ones too, and
++    the response of each point tells which thresholds it passes.
++
++    Returns None when the features have to be searched in the usual way.
++    """
++    global _sift_last_reductions
++    layers = config["sift_octave_layers"]
++    start = float(config["sift_peak_threshold"])
++
++    def create(threshold: float, count: int) -> Any:
++        return cv2.SIFT_create(
++            nfeatures=count,
++            nOctaveLayers=layers,
++            contrastThreshold=threshold,
++            edgeThreshold=config["sift_edge_threshold"],
++            sigma=float(config["sift_sigma"]),
++        )
++
++    if _sift_last_reductions == 0:
++        # The first threshold is probably enough
++        t = time.time()
++        points, desc = create(start, nfeatures).detectAndCompute(image, None)
++        logger.debug("Found {0} points in {1}s".format(len(points), time.time() - t))
++        if len(points) >= features_count or start <= 0.0001:
++            return points, desc
++
++    thresholds = [start]
++    while len(thresholds) <= max(2, _sift_last_reductions) and thresholds[-1] > 0.0001:
++        thresholds.append(_reduce_sift_threshold(thresholds[-1]))
++
++    t = time.time()
++    detector = create(thresholds[-1], 0)
++    points = detector.detect(image)
++    # Same comparison, and same precision, as in OpenCV
++    contrast = np.array([p.response for p in points], dtype=np.float32) * np.float32(
++        layers
++    )
++    logger.debug("Found {0} points in {1}s".format(len(points), time.time() - t))
++    for reductions, threshold in enumerate(thresholds):
++        passing = contrast >= np.float32(threshold)
++        count = int(passing.sum())
++        if count >= features_count or threshold <= 0.0001:
++            _sift_last_reductions = reductions
++            logger.debug("Using threshold {0}, {1} points".format(threshold, count))
++            if 0 < nfeatures < count:
++                # OpenCV keeps the strongest ones, let it choose
++                return create(threshold, nfeatures).detectAndCompute(image, None)
++            return detector.compute(image, [points[i] for i in np.flatnonzero(passing)])
++    _sift_last_reductions = len(thresholds)
++    return None
++
++
+ def extract_features_sift(
+     image: NDArray, config: Dict[str, Any], features_count: int
+ ) -> Tuple[NDArray, NDArray]:
+@@ -369,7 +436,11 @@ def extract_features_sift(
+         sift_nfeatures = int(features_count * 3 / 2)
+     sift_octave_layers = config["sift_octave_layers"]
+     sift_sigma = float(config["sift_sigma"])
+-    while True:
++    if context.OPENCV44 or context.OPENCV5:
++        found = _sift_one_pass(image, config, features_count, sift_nfeatures)
++    else:
++        found = None
++    while found is None:
+         logger.debug("Computing sift with threshold {0}".format(sift_peak_threshold))
+         t = time.time()
+         # SIFT support is in cv2 main from version 4.4.0
+@@ -407,7 +478,7 @@ def extract_features_sift(
+             logger.debug("done")
+             break
+ 
+-    points, desc = descriptor.compute(image, points)
++    points, desc = found if found is not None else descriptor.compute(image, points)
+ 
+     if desc is not None:
+         if config["feature_root"]:
+diff --git a/opensfm/features_processing.py b/opensfm/features_processing.py
+index 2147d0c4..1c3d0708 100644
+--- a/opensfm/features_processing.py
++++ b/opensfm/features_processing.py
+@@ -48,11 +48,12 @@ ConsumerArgs = ProcessQueue
+ def run_features_processing(data: DataSetBase, images: List[str], force: bool) -> None:
+     """Main entry point for running features extraction on a list of images."""
+     default_queue_size = 10
+-    max_queue_size = 200
+ 
+     mem_ceiling = data.config.get("mem_ceiling") or log.memory_available()
+ 
+     processes = data.config["processes"]
++    # Images only wait to be processed, so a few of them per process are enough
++    max_queue_size = max(default_queue_size, 2 * processes)
+     if mem_ceiling:
+         ratio_use = data.config.get("mem_ratio") or 0.9
+         mem_available = mem_ceiling * ratio_use
+@@ -106,7 +107,8 @@ def run_features_processing(data: DataSetBase, images: List[str], force: bool) -
+             )
+         for _ in range(processes):
+             arguments.append(("consumer", process_queue))
+-        parallel_map(process, arguments, processes, 1)
++        # The producers mostly wait for room in the queue, so they do not count as processes
++        parallel_map(process, arguments, processes + io_processes, 1)
+ 
+ 
+ def average_image_size(data: DataSetBase) -> float:
 diff --git a/opensfm/io.py b/opensfm/io.py
-index b9d04fdf..cdf1e58e 100644
+index b9d04fdf..836b1008 100644
 --- a/opensfm/io.py
 +++ b/opensfm/io.py
-@@ -608,8 +608,8 @@ def point_to_json(point: pymap.Landmark) -> Dict[str, Any]:
+@@ -320,8 +320,12 @@ def reconstruction_from_json(obj: Dict[str, Any]) -> types.Reconstruction:
+ 
+     # Extract points
+     if "points" in obj:
+-        for key, value in obj["points"].items():
+-            point_from_json(reconstruction, key, value)
++        points = obj["points"]
++        reconstruction.map.create_landmarks(
++            list(points),
++            np.array([p["coordinates"] for p in points.values()], float).reshape(-1, 3),
++            np.array([p["color"] for p in points.values()], float).reshape(-1, 3),
++        )
+ 
+     # Extract pano_shots
+     if "pano_shots" in obj:
+@@ -608,8 +612,8 @@ def point_to_json(point: pymap.Landmark) -> Dict[str, Any]:
      Write a point to a json object
      """
      return {
@@ -303,7 +446,21 @@ index b9d04fdf..cdf1e58e 100644
      }
  
  
-@@ -1456,8 +1456,8 @@ def imwrite_rasterio(path: str, image: NDArray) -> None:
+@@ -643,8 +647,11 @@ def reconstruction_to_json(reconstruction: types.Reconstruction) -> Dict[str, An
+         obj["shots"][shot.id] = shot_to_json(shot)
+ 
+     # Extract points
+-    for point in reconstruction.points.values():
+-        obj["points"][point.id] = point_to_json(point)
++    ids, coordinates, colors = reconstruction.map.get_landmarks_arrays()
++    obj["points"] = {
++        point_id: {"color": color, "coordinates": point}
++        for point_id, color, point in zip(ids, colors.tolist(), coordinates.tolist())
++    }
+ 
+     # Extract pano_shots
+     if hasattr(reconstruction, "pano_shots"):
+@@ -1456,8 +1463,8 @@ def imwrite_rasterio(path: str, image: NDArray) -> None:
          'count': image.shape[2],
          'blockxsize': 512,
          'blockysize': 512,
@@ -333,7 +490,7 @@ index 7784574a..fd629301 100644
          "Matched {} pairs {} in {} seconds ({} seconds/pair).".format(
              len(pairs),
 diff --git a/opensfm/reconstruction.py b/opensfm/reconstruction.py
-index de3d49e7..03631b8b 100644
+index de3d49e7..df02b7b3 100644
 --- a/opensfm/reconstruction.py
 +++ b/opensfm/reconstruction.py
 @@ -99,6 +99,9 @@ def bundle_with_gcp_annealing(
@@ -346,8 +503,25 @@ index de3d49e7..03631b8b 100644
      base_weight = config["gcp_global_weight"]
      report = {}
      for i, multiplier in enumerate(annealing_steps):
+@@ -811,15 +814,7 @@ def paint_reconstruction(
+     reconstruction: types.Reconstruction,
+ ) -> None:
+     """Set the color of the points from the color of the tracks."""
+-    for k, point in reconstruction.points.items():
+-        point.color = list(
+-            map(
+-                float,
+-                next(
+-                    iter(tracks_manager.get_track_observations(str(k)).values())
+-                ).color,
+-            )
+-        )
++    reconstruction.map.paint_landmarks(tracks_manager)
+ 
+ 
+ def grow_reconstruction(
 diff --git a/opensfm/src/lib/map/pymap.pyi b/opensfm/src/lib/map/pymap.pyi
-index 5c8952ab..aec51afc 100644
+index 5c8952ab..bcc31557 100644
 --- a/opensfm/src/lib/map/pymap.pyi
 +++ b/opensfm/src/lib/map/pymap.pyi
 @@ -236,6 +236,9 @@ class Map:
@@ -360,7 +534,28 @@ index 5c8952ab..aec51afc 100644
  
      def compute_reprojection_errors(
          self, arg0: TracksManager, arg1: ErrorType, arg2: List[str] = []
-@@ -613,6 +616,11 @@ class TracksManager:
+@@ -248,6 +251,9 @@ class Map:
+     def create_landmark(
+         self, lm_id: str, global_position: numpy.ndarray
+     ) -> Landmark: ...
++    def create_landmarks(
++        self, ids: List[str], coordinates: numpy.ndarray, colors: numpy.ndarray
++    ) -> None: ...
+ 
+     def create_pano_shot(
+         self, arg0: str, arg1: str, arg2: str, arg3: str, arg4: opensfm.pygeometry.Pose
+@@ -273,6 +279,10 @@ class Map:
+     def get_landmark(self, arg0: str) -> Landmark: ...
+     def get_landmark_view(self) -> LandmarkView: ...
+     def get_landmarks(self) -> LandmarkView: ...
++    def get_landmarks_arrays(
++        self,
++    ) -> Tuple[List[str], numpy.ndarray, numpy.ndarray]: ...
++    def paint_landmarks(self, tracks_manager: TracksManager) -> None: ...
+     def get_pano_shot(self, arg0: str) -> Shot: ...
+     def get_pano_shots(self) -> PanoShotView: ...
+     def get_reference(self) -> opensfm.pygeo.TopocentricConverter: ...
+@@ -613,6 +623,11 @@ class TracksManager:
      def add_observation(self, arg0: str, arg1: str,
                          arg2: Observation) -> None: ...
  
@@ -373,7 +568,7 @@ index 5c8952ab..aec51afc 100644
      def get_observation_pool(self) -> object: ...
  
 diff --git a/opensfm/src/lib/map/python/pybind.cc b/opensfm/src/lib/map/python/pybind.cc
-index 635045c5..7d083271 100644
+index 635045c5..0ab8f8ad 100644
 --- a/opensfm/src/lib/map/python/pybind.cc
 +++ b/opensfm/src/lib/map/python/pybind.cc
 @@ -312,6 +312,35 @@ PYBIND11_MODULE(pymap, m) {
@@ -412,7 +607,7 @@ index 635045c5..7d083271 100644
        .def("set_depth_prior", &map::TracksManager::SetDepthPrior)
        .def("get_depth_prior", &map::TracksManager::GetDepthPrior)
        .def("num_shots", &map::TracksManager::NumShots)
-@@ -643,6 +672,16 @@ PYBIND11_MODULE(pymap, m) {
+@@ -643,6 +672,62 @@ PYBIND11_MODULE(pymap, m) {
        .def("get_landmark",
             py::overload_cast<const map::LandmarkId&>(&map::Map::GetLandmark),
             py::return_value_policy::reference_internal)
@@ -426,6 +621,52 @@ index 635045c5..7d083271 100644
 +          },
 +          py::arg("s"), py::arg("A"), py::arg("b"),
 +          "Apply the similarity y = s A x + b to all the landmarks")
++      .def(
++          "create_landmarks",
++          [](map::Map& map, const std::vector<map::LandmarkId>& ids,
++             const Eigen::Ref<const MatX3d>& coordinates,
++             const Eigen::Ref<const MatX3d>& colors) {
++            if (coordinates.rows() != static_cast<Eigen::Index>(ids.size()) ||
++                colors.rows() != coordinates.rows()) {
++              throw std::runtime_error("Arrays have different sizes");
++            }
++            for (size_t i = 0; i < ids.size(); ++i) {
++              map.CreateLandmark(ids[i], coordinates.row(i).transpose())
++                  .SetColor(colors.row(i).transpose().cast<int>());
++            }
++          },
++          py::arg("ids"), py::arg("coordinates"), py::arg("colors"),
++          "Create many landmarks at once")
++      .def(
++          "get_landmarks_arrays",
++          [](const map::Map& map) {
++            const auto& landmarks = map.GetLandmarks();
++            std::vector<map::LandmarkId> ids;
++            ids.reserve(landmarks.size());
++            MatX3d coordinates(landmarks.size(), 3);
++            MatX3d colors(landmarks.size(), 3);
++            for (const auto& lm : landmarks) {
++              coordinates.row(ids.size()) = lm.second.GetGlobalPos();
++              colors.row(ids.size()) = lm.second.GetColor().cast<double>();
++              ids.push_back(lm.first);
++            }
++            return py::make_tuple(ids, coordinates, colors);
++          },
++          "Ids, coordinates and colors of all the landmarks")
++      .def(
++          "paint_landmarks",
++          [](map::Map& map, const map::TracksManager& tracks_manager) {
++            for (auto& lm : map.GetLandmarks()) {
++              const auto observations =
++                  tracks_manager.GetTrackObservations(lm.first);
++              if (observations.empty()) {
++                throw std::runtime_error("Track without observations");
++              }
++              lm.second.SetColor(observations.begin()->second.color);
++            }
++          },
++          py::arg("tracks_manager"),
++          "Set the color of the landmarks from the color of their tracks")
        .def("clear_observations_and_landmarks",
             &map::Map::ClearObservationsAndLandmarks)
        .def("clean_landmarks_below_min_observations",
