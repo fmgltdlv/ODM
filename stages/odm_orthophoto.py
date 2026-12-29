@@ -13,6 +13,7 @@ from opendm.cutline import compute_cutline
 from opendm.utils import double_quote
 from opendm import pseudogeo
 from opendm.multispectral import get_primary_band_name
+from opendm import direct_orthophoto
 
 
 class ODMOrthoPhotoStage(types.ODM_Stage):
@@ -34,80 +35,12 @@ class ODMOrthoPhotoStage(types.ODM_Stage):
                                             ignore_resolution=args.best_resolution or ((not reconstruction.is_georeferenced()) and args.ignore_gsd),
                                             has_gcp=reconstruction.has_gcp())
 
-            # odm_orthophoto definitions
-            kwargs = {
-                'odm_ortho_bin': context.odm_orthophoto_path,
-                'log': tree.odm_orthophoto_log,
-                'ortho': tree.odm_orthophoto_render,
-                'corners': tree.odm_orthophoto_corners,
-                'res': 1.0 / (resolution/100.0),
-                'bands': '',
-                'depth_idx': '',
-                'inpaint': '',
-                'utm_offsets': '',
-                'a_srs': '',
-                'vars': '',
-                'gdal_configs': '--config GDAL_CACHEMAX %s' % (get_max_memory_mb() * 1024 * 1024)
-            }
-
-            models = []
-
-            if args.use_3dmesh:
-                base_dir = tree.odm_texturing
+            if direct_orthophoto.is_used(args, tree, reconstruction, outputs):
+                if not outputs.get('orthophoto_drawn', False):
+                    direct_orthophoto.draw(args, tree, reconstruction, tree.odm_orthophoto_render)
+                os.replace(tree.odm_orthophoto_render, tree.odm_orthophoto_tif)
             else:
-                base_dir = tree.odm_25dtexturing
-                
-            model_file = tree.odm_textured_model_obj
-
-            if reconstruction.multi_camera:
-                for band in reconstruction.multi_camera:
-                    primary = band['name'] == get_primary_band_name(reconstruction.multi_camera, args.primary_band)
-                    subdir = ""
-                    if not primary:
-                        subdir = band['name'].lower()
-                    models.append(os.path.join(base_dir, subdir, model_file))
-                kwargs['bands'] = '-bands %s' % (','.join([double_quote(b['name']) for b in reconstruction.multi_camera]))
-
-                # If a RGB band is present, 
-                # use bit depth of the first non-RGB band
-                depth_idx = None
-                all_bands = [b['name'].lower() for b in reconstruction.multi_camera]
-                for b in ['rgb', 'redgreenblue']:
-                    if b in all_bands:
-                        for idx in range(len(all_bands)):
-                            if all_bands[idx] != b:
-                                depth_idx = idx
-                                break
-                        break
-                
-                if depth_idx is not None:
-                    kwargs['depth_idx'] = '-outputDepthIdx %s' % depth_idx
-            else:
-                models.append(os.path.join(base_dir, model_file))
-
-                # Perform edge inpainting on georeferenced RGB datasets
-                if reconstruction.is_georeferenced():
-                    kwargs['inpaint'] = "-inpaintThreshold 1.0"
-
-                # Thermal dataset with single band
-                if reconstruction.photos[0].band_name.upper() == "LWIR":
-                    kwargs['bands'] = '-bands lwir'
-
-            kwargs['models'] = ','.join(map(double_quote, models))
-
-            if reconstruction.is_georeferenced():
-                orthophoto_vars = orthophoto.get_orthophoto_vars(args)
-                kwargs['utm_offsets'] = "-utm_north_offset %s -utm_east_offset %s" % (reconstruction.georef.utm_north_offset, reconstruction.georef.utm_east_offset)
-                kwargs['a_srs'] = "-a_srs \"%s\"" % reconstruction.georef.proj4()
-                kwargs['vars'] = ' '.join(['-co %s=%s' % (k, orthophoto_vars[k]) for k in orthophoto_vars])
-                kwargs['ortho'] = tree.odm_orthophoto_tif # Render directly to final file
-
-            # run odm_orthophoto
-            log.ODM_INFO('Creating GeoTIFF')
-            system.run('"{odm_ortho_bin}" -inputFiles {models} '
-                       '-logFile "{log}" -outputFile "{ortho}" -resolution {res} -verbose '
-                       '-outputCornerFile "{corners}" {bands} {depth_idx} {inpaint} '
-                       '{utm_offsets} {a_srs} {vars} {gdal_configs} '.format(**kwargs), env_vars={'OMP_NUM_THREADS': args.max_concurrency})
+                self.render_models(args, tree, reconstruction, resolution)
 
             # Create georeferenced GeoTiff
             if reconstruction.is_georeferenced():
@@ -156,3 +89,79 @@ class ODMOrthoPhotoStage(types.ODM_Stage):
 
         if io.file_exists(tree.odm_orthophoto_render):
             os.remove(tree.odm_orthophoto_render)
+
+    def render_models(self, args, tree, reconstruction, resolution):
+        # odm_orthophoto definitions
+        kwargs = {
+            'odm_ortho_bin': context.odm_orthophoto_path,
+            'log': tree.odm_orthophoto_log,
+            'ortho': tree.odm_orthophoto_render,
+            'corners': tree.odm_orthophoto_corners,
+            'res': 1.0 / (resolution/100.0),
+            'bands': '',
+            'depth_idx': '',
+            'inpaint': '',
+            'utm_offsets': '',
+            'a_srs': '',
+            'vars': '',
+            'gdal_configs': '--config GDAL_CACHEMAX %s' % (get_max_memory_mb() * 1024 * 1024)
+        }
+
+        models = []
+
+        if args.use_3dmesh:
+            base_dir = tree.odm_texturing
+        else:
+            base_dir = tree.odm_25dtexturing
+            
+        model_file = tree.odm_textured_model_obj
+
+        if reconstruction.multi_camera:
+            for band in reconstruction.multi_camera:
+                primary = band['name'] == get_primary_band_name(reconstruction.multi_camera, args.primary_band)
+                subdir = ""
+                if not primary:
+                    subdir = band['name'].lower()
+                models.append(os.path.join(base_dir, subdir, model_file))
+            kwargs['bands'] = '-bands %s' % (','.join([double_quote(b['name']) for b in reconstruction.multi_camera]))
+
+            # If a RGB band is present, 
+            # use bit depth of the first non-RGB band
+            depth_idx = None
+            all_bands = [b['name'].lower() for b in reconstruction.multi_camera]
+            for b in ['rgb', 'redgreenblue']:
+                if b in all_bands:
+                    for idx in range(len(all_bands)):
+                        if all_bands[idx] != b:
+                            depth_idx = idx
+                            break
+                    break
+            
+            if depth_idx is not None:
+                kwargs['depth_idx'] = '-outputDepthIdx %s' % depth_idx
+        else:
+            models.append(os.path.join(base_dir, model_file))
+
+            # Perform edge inpainting on georeferenced RGB datasets
+            if reconstruction.is_georeferenced():
+                kwargs['inpaint'] = "-inpaintThreshold 1.0"
+
+            # Thermal dataset with single band
+            if reconstruction.photos[0].band_name.upper() == "LWIR":
+                kwargs['bands'] = '-bands lwir'
+
+        kwargs['models'] = ','.join(map(double_quote, models))
+
+        if reconstruction.is_georeferenced():
+            orthophoto_vars = orthophoto.get_orthophoto_vars(args)
+            kwargs['utm_offsets'] = "-utm_north_offset %s -utm_east_offset %s" % (reconstruction.georef.utm_north_offset, reconstruction.georef.utm_east_offset)
+            kwargs['a_srs'] = "-a_srs \"%s\"" % reconstruction.georef.proj4()
+            kwargs['vars'] = ' '.join(['-co %s=%s' % (k, orthophoto_vars[k]) for k in orthophoto_vars])
+            kwargs['ortho'] = tree.odm_orthophoto_tif # Render directly to final file
+
+        # run odm_orthophoto
+        log.ODM_INFO('Creating GeoTIFF')
+        system.run('"{odm_ortho_bin}" -inputFiles {models} '
+                   '-logFile "{log}" -outputFile "{ortho}" -resolution {res} -verbose '
+                   '-outputCornerFile "{corners}" {bands} {depth_idx} {inpaint} '
+                   '{utm_offsets} {a_srs} {vars} {gdal_configs} '.format(**kwargs), env_vars={'OMP_NUM_THREADS': args.max_concurrency})

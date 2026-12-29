@@ -201,6 +201,17 @@ externalproject_add(odm_orthophoto
                       ${CONDA_CMAKE_ARGS}
 )
 
+externalproject_add(direct_orthophoto
+    DEPENDS           opencv gdal
+    DOWNLOAD_COMMAND  ""
+    UPDATE_COMMAND    ""
+    PREFIX            ${SB_BINARY_DIR}/direct_orthophoto
+    SOURCE_DIR        ${SB_ROOT_DIR}/direct_orthophoto
+    CMAKE_ARGS        -DCMAKE_INSTALL_PREFIX:PATH=${SB_INSTALL_DIR}
+                      ${SB_EP_CMAKE_ARGS}
+                      ${CONDA_CMAKE_ARGS}
+)
+
 externalproject_add(fastrasterfilter
     DEPENDS           gdal
     GIT_REPOSITORY    https://github.com/OpenDroneMap/FastRasterFilter.git

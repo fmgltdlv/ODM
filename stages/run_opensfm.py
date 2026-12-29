@@ -7,6 +7,7 @@ from opendm import log
 from opendm import io
 from opendm import system
 from opendm import context
+from opendm import direct_orthophoto
 from opendm import gsd
 from opendm import point_cloud
 from opendm import reconstruction_json
@@ -189,10 +190,32 @@ class ODMOpenSfMStage(types.ODM_Stage):
         prepare_openmvs = not reconstruction.multi_camera and not args.fast_orthophoto and \
             not any(p.mask is not None for p in photos) and not os.path.isdir(tree.openmvs)
 
+        # Drawing the orthophoto without a mesh uses the original images
+        only_mvs = args.skip_3dmodel and direct_orthophoto.is_used(args, tree, reconstruction, outputs)
+
+        # Small images are of no use for textures, if the options changed since they were made
+        mvs_size_file = octx.path("undistorted", "mvs_size.txt")
+        if io.file_exists(mvs_size_file) and (self.rerun() or not only_mvs):
+            os.remove(mvs_size_file)
+            if io.file_exists(octx.path("undistorted", "nominal_done.txt")):
+                os.remove(octx.path("undistorted", "nominal_done.txt"))
+
         if prepare_openmvs:
-            outputs['openmvs_scene_exported'] = octx.undistort_and_export_openmvs(self.rerun(), undistort_callback)
+            mvs_size = None
+            if only_mvs:
+                mvs_size = direct_orthophoto.get_mvs_image_size(args, photos, outputs['undist_image_max_size'])
+                log.ODM_INFO("The undistorted images are only used for the dense cloud, will save them at %spx" % mvs_size)
+            outputs['openmvs_scene_exported'] = octx.undistort_and_export_openmvs(self.rerun(), undistort_callback, mvs_size)
+            if mvs_size is not None and outputs['openmvs_scene_exported']:
+                with open(mvs_size_file, 'w') as f:
+                    f.write(str(mvs_size))
         else:
             octx.convert_and_undistort(self.rerun(), undistort_callback, image_list_override)
+
+        if io.file_exists(mvs_size_file):
+            # So that OpenMVS doesn't make them even smaller
+            with open(mvs_size_file) as f:
+                outputs['undist_image_max_size'] = int(f.read())
 
         self.update_progress(95)
 
@@ -203,7 +226,9 @@ class ODMOpenSfMStage(types.ODM_Stage):
             # reconstruction.json, tracks.csv
             octx.convert_and_undistort(self.rerun(), undistort_callback, runId='primary')
 
-        if not io.file_exists(tree.opensfm_reconstruction_nvm) or self.rerun():
+        if only_mvs:
+            log.ODM_INFO("No textures will be made, will not export %s" % tree.opensfm_reconstruction_nvm)
+        elif not io.file_exists(tree.opensfm_reconstruction_nvm) or self.rerun():
             if reconstruction.multi_camera:
                 octx.run('export_visualsfm --points')
             else:

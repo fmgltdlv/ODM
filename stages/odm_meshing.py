@@ -1,4 +1,5 @@
 import os, math
+from functools import partial
 
 from opendm import log
 from opendm import io
@@ -7,6 +8,7 @@ from opendm import context
 from opendm import mesh
 from opendm import gsd
 from opendm import concurrency
+from opendm import direct_orthophoto
 from opendm import types
 from opendm.dem import commands
 
@@ -69,8 +71,11 @@ class ODMeshingStage(types.ODM_Stage):
             tasks.append(mesh_3d)
 
         # Always generate a 2.5D mesh
-        # unless --use-3dmesh is set.
-        if not args.use_3dmesh:
+        # unless --use-3dmesh is set, or it's not needed for the orthophoto.
+        if direct_orthophoto.is_used(args, tree, reconstruction, outputs):
+            if not io.file_exists(direct_orthophoto.surface_path(tree)) or self.rerun():
+                tasks.append(partial(direct_orthophoto.create_surface, args, tree, reconstruction))
+        elif not args.use_3dmesh:
             tasks.append(mesh_25d)
 
         concurrency.run_side_by_side(tasks)

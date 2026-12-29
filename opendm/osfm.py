@@ -3,6 +3,7 @@ OpenSfM related utils
 """
 
 import os, shutil, sys, json, argparse, copy
+import cv2
 import yaml
 import numpy as np
 import pyproj
@@ -511,9 +512,11 @@ class OSFMContext:
         log.ODM_INFO("Exporting scene to OpenMVS")
         export_openmvs.run_dataset(DataSet(self.opensfm_project_path), None)
 
-    def undistort_images(self, imageFilter=None):
+    def undistort_images(self, imageFilter=None, mvs_size=None):
         """
         Undistort the images only, not the reconstruction and the tracks
+        :param mvs_size: save them at this size, the way OpenMVS would resize them, and
+            without what only textures need
         """
         ds = DataSet(self.opensfm_project_path)
 
@@ -533,10 +536,20 @@ class OSFMContext:
             def save_undistorted_shot_ids(self, ushot_dict):
                 pass
 
+            def save_undistorted_image(self, image, array):
+                if mvs_size is not None and max(array.shape[:2]) > mvs_size:
+                    scale = mvs_size / max(array.shape[:2])
+                    array = cv2.resize(array, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                super().save_undistorted_image(image, array)
+
+            def save_undistorted_validity_mask(self, image, array):
+                if mvs_size is None:
+                    super().save_undistorted_validity_mask(image, array)
+
         udata = ImagesOnly(ds, self.path("undistorted"), io_handler=ds.io_handler)
         undistort_reconstruction_with_images(None, reconstruction, ds, udata, imageFilter)
 
-    def undistort_and_export_openmvs(self, rerun=False, imageFilter=None):
+    def undistort_and_export_openmvs(self, rerun=False, imageFilter=None, mvs_size=None):
         """
         Same as convert_and_undistort followed by export_openmvs, but the images are
         undistorted while the rest, which uses a single core, is done by another process.
@@ -551,7 +564,7 @@ class OSFMContext:
 
         if not io.file_exists(done_flag_file) or rerun:
             with run_in_background(prepare):
-                self.undistort_images(imageFilter)
+                self.undistort_images(imageFilter, mvs_size)
 
             self.touch(done_flag_file)
             return True

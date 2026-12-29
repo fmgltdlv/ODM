@@ -7,6 +7,7 @@ from opendm import system
 from opendm import context
 from opendm import types
 from opendm import concurrency
+from opendm import direct_orthophoto
 from opendm.multispectral import get_primary_band_name
 from opendm.photo import find_largest_photo_dim
 from opendm.objpacker import obj_pack
@@ -24,6 +25,8 @@ class ODMMvsTexStage(types.ODM_Stage):
         if max_dim > 8000:
             log.ODM_INFO("Large input images (%s pixels), increasing maximum texture size." % max_dim)
             max_texture_size *= 3
+
+        draw_directly = direct_orthophoto.is_used(args, tree, reconstruction, outputs)
 
         class nonloc:
             runs = []
@@ -43,7 +46,7 @@ class ODMMvsTexStage(types.ODM_Stage):
                     'labeling_file': os.path.join(tree.odm_texturing, "odm_textured_model_geo_labeling.vec") if subdir else None
                 }]
 
-            if not args.use_3dmesh:
+            if not args.use_3dmesh and not draw_directly:
                 nonloc.runs += [{
                     'out_dir': os.path.join(tree.odm_25dtexturing, subdir),
                     'model': tree.odm_25dmesh,
@@ -68,7 +71,7 @@ class ODMMvsTexStage(types.ODM_Stage):
         # Started at the end of the opensfm stage
         concurrency.wait_for_background_task(outputs, 'opensfm_nvm')
 
-        progress_per_run = 100.0 / len(nonloc.runs)
+        progress_per_run = 100.0 / max(1, len(nonloc.runs))
         finished = []
 
         def texture(r):
@@ -196,6 +199,12 @@ class ODMMvsTexStage(types.ODM_Stage):
             for r in nonloc.runs:
                 if not r['primary']:
                     texture(r)
+
+            if draw_directly and args.end_with != 'mvs_texturing' and \
+                    (self.rerun() or not io.file_exists(tree.odm_orthophoto_tif)):
+                # In place of the textures, so that the export of the point cloud goes on meanwhile
+                direct_orthophoto.draw(args, tree, reconstruction, tree.odm_orthophoto_render)
+                outputs['orthophoto_drawn'] = True
 
         if can_export_early(args, tree, reconstruction):
             # The export mostly uses a single core, don't make later stages wait for it

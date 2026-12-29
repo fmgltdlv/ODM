@@ -59,6 +59,7 @@ rerun_stages = {
     'optimize_disk_space': None,
     'orthophoto_compression': 'odm_orthophoto',
     'orthophoto_cutline': 'odm_orthophoto',
+    'orthophoto_direct': 'opensfm',
     'orthophoto_kmz': 'odm_orthophoto',
     'orthophoto_no_tiled': 'odm_orthophoto',
     'orthophoto_png': 'odm_orthophoto',
@@ -784,6 +785,16 @@ def config(argv=None, parser=None):
                         choices=['JPEG', 'LZW', 'PACKBITS', 'DEFLATE', 'LZMA', 'NONE'],
                         default='DEFLATE',
                         help='Set the compression to use for orthophotos. Can be one of: %(choices)s. Default: %(default)s')
+
+    parser.add_argument('--orthophoto-direct',
+            action=StoreTrue,
+            nargs=0,
+            default=False,
+            help='Draw the orthophoto straight from the surface model and the original photos, without making a 2.5D mesh and '
+            'its textures first. It is faster, uses much less disk space and the orthophoto is a bit sharper, but there is no textured '
+            '2.5D model. Moving objects such as cars are kept more often. Only for georeferenced JPEG photos of regular cameras, '
+            'other datasets use a mesh as usual. Default: '
+            '%(default)s')
 
     parser.add_argument('--orthophoto-cutline',
             action=StoreTrue,

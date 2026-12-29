@@ -68,6 +68,7 @@ omvs_reconstructmesh_path = os.path.join(superbuild_bin_path, "ReconstructMesh")
 fpcfilter_path = os.path.join(superbuild_bin_path, "FPCFilter")
 
 odm_orthophoto_path = os.path.join(superbuild_bin_path, "odm_orthophoto")
+direct_orthophoto_path = os.path.join(superbuild_bin_path, "direct_orthophoto")
 settings_path = os.path.join(root_path, 'settings.yaml')
 
 # Define supported image extensions
