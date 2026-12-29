@@ -2,10 +2,78 @@ from opendm import context
 from opendm.system import run
 from opendm import log
 from opendm.point_cloud import export_summary_json
-from osgeo import ogr
-import json, os
+from osgeo import gdal, ogr
+import numpy as np
+import json, math, os
 from opendm.concurrency import get_max_memory
 from opendm.utils import double_quote
+
+def crop_on_same_grid(gpkg_path, input_file, output_file, gdal_options, strip_rows=2048):
+    """
+    Crop a raster with an alpha band by copying its pixels. Gives the same result as
+    gdalwarp -crop_to_cutline -dstalpha, which spends most of its time on a single core
+    to resample pixels that do not move.
+    :return False, without writing anything, if the raster has to be warped instead
+    """
+    source = gdal.OpenEx(input_file, gdal.OF_RASTER, open_options=['NUM_THREADS=%s' % gdal_options.get('NUM_THREADS', 'ALL_CPUS')])
+    cutline = ogr.Open(gpkg_path)
+    if source is None or cutline is None or cutline.GetLayerCount() != 1:
+        return False
+    layer = cutline.GetLayer(0)
+    srs, layer_srs = source.GetSpatialRef(), layer.GetSpatialRef()
+    x0, dx, rx, y0, ry, dy = source.GetGeoTransform()
+    count = source.RasterCount
+    dtype = source.GetRasterBand(1).DataType
+    opaque = {gdal.GDT_Byte: 255, gdal.GDT_UInt16: 65535}.get(dtype)
+    if (srs is None or layer_srs is None or not srs.IsSame(layer_srs) or
+            rx != 0 or ry != 0 or dx <= 0 or dy >= 0 or
+            count < 2 or opaque is None or layer.GetFeatureCount() == 0 or
+            source.GetRasterBand(count).GetColorInterpretation() != gdal.GCI_AlphaBand or
+            any(source.GetRasterBand(b).GetColorInterpretation() == gdal.GCI_AlphaBand for b in range(1, count)) or
+            any(source.GetRasterBand(b).DataType != dtype or source.GetRasterBand(b).GetNoDataValue() is not None
+                for b in range(1, count + 1))):
+        return False
+
+    # Pixels that are entirely within the extent of the cutline
+    min_x, max_x, min_y, max_y = layer.GetExtent()
+    eps = 1e-5
+    left, right = math.ceil((min_x - x0) / dx - eps), math.floor((max_x - x0) / dx + eps)
+    top, bottom = math.ceil((max_y - y0) / dy - eps), math.floor((min_y - y0) / dy + eps)
+    if left < 0 or top < 0 or right > source.RasterXSize or bottom > source.RasterYSize or left >= right or top >= bottom:
+        return False
+    width, height = right - left, bottom - top
+
+    output = gdal.GetDriverByName('GTiff').Create(output_file, width, height, count, dtype,
+                                                  options=['%s=%s' % o for o in gdal_options.items()] +
+                                                          (['PHOTOMETRIC=RGB', 'ALPHA=YES'] if count == 4 else []))
+    output.SetSpatialRef(srs)
+    output.SetGeoTransform((x0 + left * dx, dx, 0, y0 + top * dy, 0, dy))
+    output.SetMetadata(source.GetMetadata())
+    for b in range(1, count + 1):
+        band = source.GetRasterBand(b)
+        output.GetRasterBand(b).SetColorInterpretation(band.GetColorInterpretation())
+        if band.GetDescription():
+            output.GetRasterBand(b).SetDescription(band.GetDescription())
+
+    for row in range(0, height, strip_rows):
+        rows = min(strip_rows, height - row)
+        pixels = source.ReadAsArray(left, top + row, width, rows, interleave='pixel')
+
+        inside = gdal.GetDriverByName('MEM').Create('', width, rows, 1, gdal.GDT_Byte)
+        inside.SetSpatialRef(srs)
+        inside.SetGeoTransform((x0 + left * dx, dx, 0, y0 + (top + row) * dy, 0, dy))
+        gdal.RasterizeLayer(inside, [1], layer, burn_values=[1])
+
+        alpha = pixels[:, :, -1]
+        visible = alpha == opaque
+        if not np.array_equal(visible, alpha != 0):
+            raise ValueError('some pixels are partly transparent')
+        pixels *= (visible & (inside.ReadAsArray() != 0))[:, :, None]
+        output.WriteArray(pixels, 0, row, interleave='pixel')
+
+    output.FlushCache()
+    return True
+
 
 class Cropper:
     def __init__(self, storage_dir, files_prefix = "crop"):
@@ -39,6 +107,19 @@ class Cropper:
 
         original_geotiff = os.path.join(path, "{}.original{}".format(basename, ext))
         os.replace(geotiff_path, original_geotiff)
+
+        try:
+            # Same result as below, but faster
+            if warp_options == ['-dstalpha'] and crop_on_same_grid(gpkg_path, original_geotiff, geotiff_path, gdal_options):
+                if not keep_original:
+                    os.remove(original_geotiff)
+                return geotiff_path
+        except Exception as e:
+            log.ODM_WARNING('Cannot copy the pixels to crop, will use gdalwarp: {}'.format(e))
+
+        # Otherwise gdalwarp would add to it
+        if os.path.exists(geotiff_path):
+            os.remove(geotiff_path)
 
         try:
             kwargs = {
