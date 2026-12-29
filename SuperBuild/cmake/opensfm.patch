@@ -55,6 +55,20 @@ index 11976711..0155a3d8 100644
  
  
  def image_path(image: str, udata: UndistortedDataSet) -> str:
+diff --git a/opensfm/align.py b/opensfm/align.py
+index 43cd3550..3b4615c0 100644
+--- a/opensfm/align.py
++++ b/opensfm/align.py
+@@ -62,8 +62,7 @@ def apply_similarity(
+     :param b: The translation vector (3)
+     """
+     # Align points.
+-    for point in reconstruction.points.values():
+-        point.coordinates = s * A.dot(point.coordinates) + b
++    reconstruction.map.transform_landmarks(s, A, b)
+ 
+     # Align rig instances
+     for rig_instance in reconstruction.rig_instances.values():
 diff --git a/opensfm/commands/__init__.py b/opensfm/commands/__init__.py
 index dc201005..a172cb02 100644
 --- a/opensfm/commands/__init__.py
@@ -332,6 +346,41 @@ index de3d49e7..03631b8b 100644
      base_weight = config["gcp_global_weight"]
      report = {}
      for i, multiplier in enumerate(annealing_steps):
+diff --git a/opensfm/src/lib/map/pymap.pyi b/opensfm/src/lib/map/pymap.pyi
+index 5c8952ab..12873f23 100644
+--- a/opensfm/src/lib/map/pymap.pyi
++++ b/opensfm/src/lib/map/pymap.pyi
+@@ -236,6 +236,9 @@ class Map:
+     def set_observation_pool(self, pool: object) -> None: ...
+     def clean_landmarks_below_min_observations(self, arg0: int) -> None: ...
+     def clear_observations_and_landmarks(self) -> None: ...
++    def transform_landmarks(
++        self, s: float, A: numpy.ndarray, b: numpy.ndarray
++    ) -> None: ...
+ 
+     def compute_reprojection_errors(
+         self, arg0: TracksManager, arg1: ErrorType, arg2: List[str] = []
+diff --git a/opensfm/src/lib/map/python/pybind.cc b/opensfm/src/lib/map/python/pybind.cc
+index 635045c5..3a80ee55 100644
+--- a/opensfm/src/lib/map/python/pybind.cc
++++ b/opensfm/src/lib/map/python/pybind.cc
+@@ -643,6 +643,16 @@ PYBIND11_MODULE(pymap, m) {
+       .def("get_landmark",
+            py::overload_cast<const map::LandmarkId&>(&map::Map::GetLandmark),
+            py::return_value_policy::reference_internal)
++      .def(
++          "transform_landmarks",
++          [](map::Map& map, double s, const Mat3d& A, const Vec3d& b) {
++            for (auto& lm : map.GetLandmarks()) {
++              const Vec3d rotated = A * lm.second.GetGlobalPos();
++              lm.second.SetGlobalPos(s * rotated + b);
++            }
++          },
++          py::arg("s"), py::arg("A"), py::arg("b"),
++          "Apply the similarity y = s A x + b to all the landmarks")
+       .def("clear_observations_and_landmarks",
+            &map::Map::ClearObservationsAndLandmarks)
+       .def("clean_landmarks_below_min_observations",
 diff --git a/opensfm/tracking.py b/opensfm/tracking.py
 index 08fbc082..d455059c 100644
 --- a/opensfm/tracking.py
