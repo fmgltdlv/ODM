@@ -30,7 +30,8 @@
 namespace {
 
 const int CELL = 12;           // pixels of the orthophoto per cell
-const int CANDIDATES = 12;     // photos considered for each cell
+const int CANDIDATES = 48;     // photos considered for each cell
+const int FILL = 6;            // cells to fill inside of something that moved
 const int SWEEPS = 24;         // to choose the photos
 const float LAMBDA = 0.1f;     // how freely the color correction of a photo can change
 const float HIDDEN = 1e-4f;    // quality of a photo that does not see the cell
@@ -79,7 +80,8 @@ struct Candidate {
     float quality = 0;
     int32_t view = -1;
     uint8_t color[3] = {0, 0, 0};
-    uint8_t outlier = 0;
+    uint8_t outlier : 1, hidden : 1, edge : 1, fill : 1;
+    Candidate(): outlier(0), hidden(0), edge(0), fill(0) {}
 };
 
 struct Timer {
@@ -304,7 +306,7 @@ class Ortho {
                 for (double rise = 0.25; rise < end; rise = rise*1.25 + 0.05) {
                     const int cc = (int)std::lround(c + dx*rise/dz/size), rr = (int)std::lround(r - dy*rise/dz/size);
                     if (cc < 0 || rr < 0 || cc >= cw || rr >= ch) break;
-                    if (ctop[cell(rr, cc)] > cz[i] + rise + 0.15) { q.quality *= HIDDEN; break; }
+                    if (ctop[cell(rr, cc)] > cz[i] + rise + 0.15) { q.quality *= HIDDEN; q.hidden = 1; break; }
                 }
                 float color[3];
                 sample(small, (x + 0.5)*sx - 0.5, (y + 0.5)*sy - 0.5, color);
@@ -330,24 +332,77 @@ class Ortho {
         return (v[n/2] + *std::max_element(v, v + n/2))*0.5f;
     }
 
-    // photos with a color unlike the others: something that moved, or a wrong height
+    // Photos with a color unlike most of the others: something that moved, or a wrong height.
+    // The photos from right above are often taken within seconds, and can all show the same
+    // vehicle waiting there. So all the photos have a say, also those that see it from the side.
     void findOutliers() {
-        #pragma omp parallel for schedule(static)
+        const int NEAR = 20;
+        #pragma omp parallel for schedule(dynamic, 1024)
         for (int64_t i = 0; i < (int64_t)has.size(); ++i) {
             Candidate *c = &candidates[i*CANDIDATES];
-            int n = 0;
+            int n = 0, seen[CANDIDATES], m = 0;
             while (n < CANDIDATES && c[n].view >= 0) ++n;
             if (!n) { has[i] = 0; continue; }
-            if (n < 4) continue;
-            float mid[3], v[CANDIDATES], dev[CANDIDATES];
-            for (int k = 0; k < 3; ++k) { for (int j = 0; j < n; ++j) v[j] = c[j].color[k]; mid[k] = median(v, n); }
+            for (int j = 0; j < n; ++j) if (!c[j].hidden) seen[m++] = j;
+            if (m < 4) continue;
+            // the color that most photos agree on
+            const auto differ = [](const Candidate &a, const Candidate &b) {
+                int d = 0;
+                for (int k = 0; k < 3; ++k) d = std::max(d, std::abs(a.color[k] - b.color[k]));
+                return d;
+            };
+            int most = 0, center = 0;
+            for (int a = 0; a < m; ++a) {
+                int count = 0;
+                for (int b = 0; b < m; ++b) count += differ(c[seen[a]], c[seen[b]]) <= NEAR;
+                if (count > most) { most = count; center = seen[a]; }
+            }
+            float mid[3] = {0, 0, 0}, v[CANDIDATES], dev[CANDIDATES];
+            if (most*3 >= m) {
+                for (int a = 0; a < m; ++a) if (differ(c[seen[a]], c[center]) <= NEAR)
+                    for (int k = 0; k < 3; ++k) mid[k] += (float)c[seen[a]].color[k]/most;
+            } else {
+                for (int k = 0; k < 3; ++k) { for (int a = 0; a < m; ++a) v[a] = c[seen[a]].color[k]; mid[k] = median(v, m); }
+            }
             for (int j = 0; j < n; ++j) {
                 dev[j] = 0;
                 for (int k = 0; k < 3; ++k) dev[j] = std::max(dev[j], std::abs(c[j].color[k] - mid[k]));
-                v[j] = dev[j];
             }
-            const float limit = std::max(20.f, 4*median(v, n));
+            // how much the ones that agree vary
+            int near = 0;
+            for (int a = 0; a < m; ++a) if (most*3 < m || differ(c[seen[a]], c[center]) <= NEAR) v[near++] = dev[seen[a]];
+            // things look more alike in the shade
+            const float light = std::max(mid[0], std::max(mid[1], mid[2]));
+            const float limit = std::max(std::min(20.f, 4 + light*0.1f), 4*median(v, near));
             for (int j = 0; j < n; ++j) if (dev[j] > limit) { c[j].quality *= OUTLIER; c[j].outlier = 1; }
+        }
+        // Parts of something that moved can look normal: those that are mostly surrounded by
+        // the rest of it are not, and it's better to stay away from its edge
+        const auto around = [&](int r, int c, int32_t view) {
+            int n = 0;
+            for (int y = std::max(r - 1, 0); y <= std::min(r + 1, ch - 1); ++y) for (int x = std::max(c - 1, 0); x <= std::min(c + 1, cw - 1); ++x) {
+                const Candidate *o = find(cell(y, x), view);
+                n += o && o->outlier;
+            }
+            return n;
+        };
+        for (int pass = 0; pass <= FILL; ++pass) {
+            #pragma omp parallel for schedule(dynamic, 16)
+            for (int r = 0; r < ch; ++r) for (int c = 0; c < cw; ++c) {
+                Candidate *mine = &candidates[cell(r, c)*CANDIDATES];
+                for (int k = 0; k < CANDIDATES && mine[k].view >= 0; ++k) {
+                    if (mine[k].outlier) continue;
+                    const int n = around(r, c, mine[k].view);
+                    mine[k].edge = n >= 2; mine[k].fill = n >= 5;
+                }
+            }
+            if (pass == FILL) break;
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < (int64_t)candidates.size(); ++i) {
+                Candidate &c = candidates[i];
+                if (c.view < 0 || !c.fill) continue;
+                c.fill = 0; c.outlier = 1; c.quality *= OUTLIER;
+            }
         }
     }
 
@@ -360,7 +415,7 @@ class Ortho {
         const float best = std::max(top[(size_t)(top.size()*0.995)], 1e-9f);
         const auto cost = [&](const Candidate *c) {
             if (!c) return 50.f;
-            return c->quality < 1e-3f ? 20.f : std::max(0.f, 1 - c->quality/best);
+            return c->quality < 1e-3f ? 20.f : std::max(0.f, 1 - c->quality/best) + (c->edge ? 1.f : 0.f);
         };
         label.assign(has.size(), -1);
         #pragma omp parallel for schedule(static)
@@ -425,10 +480,13 @@ class Ortho {
             if (!has[a] || !has[b]) return;
             if (label[a] == label[b]) { w = LAMBDA; return; }
             const Candidate *aa = find(a, label[a]), *ab = find(a, label[b]), *ba = find(b, label[a]), *bb = find(b, label[b]);
+            // only where both photos see the ground, not something that moved
+            const auto good = [](const Candidate *p, const Candidate *q) { return p && q && !p->outlier && !q->outlier && !p->edge && !q->edge; };
             int m = 0;
-            if (aa && ab) { for (int k = 0; k < 3; ++k) d[k] += (float)aa->color[k] - ab->color[k]; ++m; }
-            if (ba && bb) { for (int k = 0; k < 3; ++k) d[k] += (float)ba->color[k] - bb->color[k]; ++m; }
-            if (m) d *= 1.f/m;
+            if (good(aa, ab)) { for (int k = 0; k < 3; ++k) d[k] += (float)aa->color[k] - ab->color[k]; ++m; }
+            if (good(ba, bb)) { for (int k = 0; k < 3; ++k) d[k] += (float)ba->color[k] - bb->color[k]; ++m; }
+            if (!m) { w = LAMBDA*0.1f; return; }
+            d *= 1.f/m;
             // a large difference means different things in the two photos, not a different exposure
             const float s = std::max(std::abs(d[0]), std::max(std::abs(d[1]), std::abs(d[2])))/12;
             w = 1/(1 + s*s*s*s);
