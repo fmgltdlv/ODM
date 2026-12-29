@@ -347,7 +347,7 @@ index de3d49e7..03631b8b 100644
      report = {}
      for i, multiplier in enumerate(annealing_steps):
 diff --git a/opensfm/src/lib/map/pymap.pyi b/opensfm/src/lib/map/pymap.pyi
-index 5c8952ab..12873f23 100644
+index 5c8952ab..aec51afc 100644
 --- a/opensfm/src/lib/map/pymap.pyi
 +++ b/opensfm/src/lib/map/pymap.pyi
 @@ -236,6 +236,9 @@ class Map:
@@ -360,11 +360,59 @@ index 5c8952ab..12873f23 100644
  
      def compute_reprojection_errors(
          self, arg0: TracksManager, arg1: ErrorType, arg2: List[str] = []
+@@ -613,6 +616,11 @@ class TracksManager:
+     def add_observation(self, arg0: str, arg1: str,
+                         arg2: Observation) -> None: ...
+ 
++    def add_observations(self, shots: List[str], shot_indices: numpy.ndarray,
++                         tracks: numpy.ndarray, features: numpy.ndarray,
++                         points: numpy.ndarray,
++                         colors: numpy.ndarray) -> None: ...
++
+     def get_observation_index(self, shot_id: str, track_id: str) -> int: ...
+     def get_observation_pool(self) -> object: ...
+ 
 diff --git a/opensfm/src/lib/map/python/pybind.cc b/opensfm/src/lib/map/python/pybind.cc
-index 635045c5..3a80ee55 100644
+index 635045c5..7d083271 100644
 --- a/opensfm/src/lib/map/python/pybind.cc
 +++ b/opensfm/src/lib/map/python/pybind.cc
-@@ -643,6 +643,16 @@ PYBIND11_MODULE(pymap, m) {
+@@ -312,6 +312,35 @@ PYBIND11_MODULE(pymap, m) {
+       .def_static("merge_tracks_manager",
+                   &map::TracksManager::MergeTracksManager)
+       .def("add_observation", &map::TracksManager::AddObservation)
++      .def(
++          "add_observations",
++          [](map::TracksManager& manager, const std::vector<map::ShotId>& shots,
++             const Eigen::Ref<const Eigen::VectorXi>& shot_indices,
++             const Eigen::Ref<const Eigen::VectorXi>& tracks,
++             const Eigen::Ref<const Eigen::VectorXi>& features,
++             const Eigen::Ref<const Eigen::Matrix<
++                 double, Eigen::Dynamic, 3, Eigen::RowMajor>>& points,
++             const Eigen::Ref<const Eigen::Matrix<
++                 int, Eigen::Dynamic, 3, Eigen::RowMajor>>& colors) {
++            const auto size = shot_indices.size();
++            if (tracks.size() != size || features.size() != size ||
++                points.rows() != size || colors.rows() != size) {
++              throw std::runtime_error("Arrays of different lengths");
++            }
++            for (Eigen::Index i = 0; i < size; ++i) {
++              manager.AddObservation(
++                  shots.at(shot_indices[i]), std::to_string(tracks[i]),
++                  map::Observation(points(i, 0), points(i, 1),
++                                   static_cast<float>(points(i, 2)),
++                                   colors(i, 0), colors(i, 1), colors(i, 2),
++                                   features[i]));
++            }
++          },
++          py::arg("shots"), py::arg("shot_indices"), py::arg("tracks"),
++          py::arg("features"), py::arg("points"), py::arg("colors"),
++          "Add many observations without semantics, one per row. Points are "
++          "x, y, scale",
++          py::call_guard<py::gil_scoped_release>())
+       .def("set_depth_prior", &map::TracksManager::SetDepthPrior)
+       .def("get_depth_prior", &map::TracksManager::GetDepthPrior)
+       .def("num_shots", &map::TracksManager::NumShots)
+@@ -643,6 +672,16 @@ PYBIND11_MODULE(pymap, m) {
        .def("get_landmark",
             py::overload_cast<const map::LandmarkId&>(&map::Map::GetLandmark),
             py::return_value_policy::reference_internal)
@@ -381,8 +429,64 @@ index 635045c5..3a80ee55 100644
        .def("clear_observations_and_landmarks",
             &map::Map::ClearObservationsAndLandmarks)
        .def("clean_landmarks_below_min_observations",
+diff --git a/opensfm/src/lib/map/src/tracks_manager.cc b/opensfm/src/lib/map/src/tracks_manager.cc
+index 1bc70fef..a87c7a86 100644
+--- a/opensfm/src/lib/map/src/tracks_manager.cc
++++ b/opensfm/src/lib/map/src/tracks_manager.cc
+@@ -639,25 +639,44 @@ TracksManager::GetAllPairsConnectivity(
+     }
+   }
+ 
++  // Compare and count with integers, there are millions of pairs to look at
++  const size_t num_shots = shot_ids_.size();
++  std::vector<StringId> by_name(num_shots);
++  std::iota(by_name.begin(), by_name.end(), 0);
++  std::sort(by_name.begin(), by_name.end(), [this](StringId a, StringId b) {
++    return shot_ids_[a] < shot_ids_[b];
++  });
++  std::vector<size_t> rank(num_shots);
++  for (size_t i = 0; i < num_shots; ++i) {
++    rank[by_name[i]] = i;
++  }
++
++  absl::flat_hash_map<size_t, size_t> pair_to_count;
++  std::vector<std::pair<size_t, int>> counts;  // in order of appearance
+   for (StringId track_idx : tracks_to_use) {
+     const auto& track_entries = shots_per_track_[track_idx];
+ 
+-    for (const auto& [shot_idx1, _] : track_entries) {
++    for (const auto& [shot_idx1, _1] : track_entries) {
+       if (!shots_to_use[shot_idx1]) {
+         continue;
+       }
+-      const auto& shot_id1 = shot_ids_[shot_idx1];
+-      for (const auto& [shot_idx2, _] : track_entries) {
+-        if (!shots_to_use[shot_idx2]) {
++      for (const auto& [shot_idx2, _2] : track_entries) {
++        if (!shots_to_use[shot_idx2] || rank[shot_idx1] >= rank[shot_idx2]) {
+           continue;
+         }
+-        const auto& shot_id2 = shot_ids_[shot_idx2];
+-        if (shot_id1 < shot_id2) {
+-          ++common_per_pair[std::make_pair(shot_id1, shot_id2)];
++        const size_t pair = shot_idx1 * num_shots + shot_idx2;
++        const auto [it, inserted] = pair_to_count.try_emplace(pair, counts.size());
++        if (inserted) {
++          counts.emplace_back(pair, 0);
+         }
++        ++counts[it->second].second;
+       }
+     }
+   }
++  for (const auto& [pair, count] : counts) {
++    common_per_pair[std::make_pair(shot_ids_[pair / num_shots],
++                                   shot_ids_[pair % num_shots])] = count;
++  }
+   return common_per_pair;
+ }
+ 
 diff --git a/opensfm/tracking.py b/opensfm/tracking.py
-index 08fbc082..d455059c 100644
+index 08fbc082..1012da86 100644
 --- a/opensfm/tracking.py
 +++ b/opensfm/tracking.py
 @@ -9,7 +9,8 @@ from numpy.typing import NDArray
@@ -395,7 +499,7 @@ index 08fbc082..d455059c 100644
  
  
  logger: logging.Logger = logging.getLogger(__name__)
-@@ -93,20 +94,7 @@ def create_tracks_manager_from_matches_iter(
+@@ -93,22 +94,19 @@ def create_tracks_manager_from_matches_iter(
      logger.debug("Merging features onto tracks")
  
      logger.debug("Running union-find to find aggregated tracks")
@@ -413,23 +517,39 @@ index 08fbc082..d455059c 100644
 -            sets[p] = [i]
 -
 -    tracks = [t for t in sets.values() if _good_track(t, min_length)]
-+    tracks = _link_matches(matches(), min_length)
++    names, images, feature_ids, lengths = _link_matches(matches(), min_length)
  
      logger.debug("Constructing TracksManager from tracks")
++    if not segmentations and not instances and not depths:
++        return _create_tracks_manager_from_arrays(
++            features, colors, names, images, feature_ids, lengths
++        )
++
++    members = list(zip([names[i] for i in images.tolist()], feature_ids.tolist()))
++    stops = np.cumsum(lengths)
++    tracks = [
++        members[s:e] for s, e in zip((stops - lengths).tolist(), stops.tolist())
++    ]
      NO_VALUE = pymap.Observation.NO_SEMANTIC_VALUE
-@@ -327,6 +315,80 @@ def np_all_common_tracks_with_features(
+     tracks_manager = pymap.TracksManager()
+     num_observations = 0
+@@ -327,6 +325,121 @@ def np_all_common_tracks_with_features(
      return np.reshape(common_tracks_data, newshape=(len(common_tracks_data), )), common_tracks_index
  
  
 +def _link_matches(
 +    matches: t.Iterator[Tuple[Tuple[str, str], List[Tuple[int, int]]]],
 +    min_length: int,
-+) -> List[List[Tuple[str, int]]]:
++) -> Tuple[List[str], NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
 +    """
 +    Group the features connected by matches, and keep the good groups.
 +
 +    Gives the same tracks, in the same order, as adding the matches one by one
 +    to a union-find structure.
++
++    Returns:
++        tuple: image names, index of the image and of the feature of each
++        track member with the tracks one after the other, length of each track
 +    """
 +    image_index: Dict[str, int] = {}
 +    chunks = []
@@ -444,7 +564,8 @@ index 08fbc082..d455059c 100644
 +        chunk[:, 2], chunk[:, 3] = i2, pairs[:, 1]
 +        chunks.append(chunk)
 +    if not chunks:
-+        return []
++        empty = np.empty(0, dtype=np.int64)
++        return [], empty, empty, empty
 +
 +    # One (image, feature) per row, both ends of a match one after the other
 +    ends = np.concatenate(chunks).reshape(-1, 2)
@@ -486,13 +607,49 @@ index 08fbc082..d455059c 100644
 +    good = lengths >= min_length
 +    good[repeated] = False
 +
-+    names = list(image_index)
-+    features = list(zip([names[i] for i in images.tolist()], feature_ids.tolist()))
-+    stops = np.cumsum(lengths)
-+    starts = stops - lengths
-+    return [
-+        features[s:e] for s, e in zip(starts[good].tolist(), stops[good].tolist())
-+    ]
++    keep = good[labels]
++    return list(image_index), images[keep], feature_ids[keep], lengths[good]
++
++
++def _create_tracks_manager_from_arrays(
++    features: Dict[str, NDArray[np.float64]],
++    colors: Dict[str, NDArray[np.int32]],
++    names: List[str],
++    images: NDArray[np.int64],
++    feature_ids: NDArray[np.int64],
++    lengths: NDArray[np.int64],
++) -> TracksManager:
++    """Create the TracksManager from the output of _link_matches."""
++    track_ids = np.repeat(np.arange(len(lengths)), lengths)
++    has_features = np.array([name in features for name in names], dtype=bool)
++    if not has_features.all():
++        keep = has_features[images]
++        images, feature_ids, track_ids = images[keep], feature_ids[keep], track_ids[keep]
++
++    points = np.empty((len(images), 3), dtype=np.float64)
++    points_colors = np.empty((len(images), 3), dtype=np.int32)
++    by_image = np.argsort(images, kind="stable")
++    stops = np.cumsum(np.bincount(images, minlength=len(names)))
++    for name, start, stop in zip(names, [0, *stops[:-1]], stops):
++        if stop > start:
++            rows = by_image[start:stop]
++            points[rows] = features[name][feature_ids[rows]]
++            points_colors[rows] = colors[name][feature_ids[rows]]
++
++    tracks_manager = pymap.TracksManager()
++    tracks_manager.add_observations(
++        names,
++        images.astype(np.int32),
++        track_ids.astype(np.int32),
++        feature_ids.astype(np.int32),
++        points,
++        points_colors,
++    )
++    logger.info(
++        f"{len(lengths)} tracks, {len(images)} observations,"
++        " 0 depth priors added to TracksManager"
++    )
++    return tracks_manager
 +
 +
  def _good_track(track: List[Tuple[str, int]], min_length: int) -> bool:
