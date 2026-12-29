@@ -77,6 +77,7 @@ rerun_stages = {
     'pc_fusion_reprojection': 'openmvs',
     'pc_crop_to_roi': 'openmvs',
     'pc_skip_geometric': 'openmvs',
+    'pc_depth_tries': 'openmvs',
     'primary_band': 'dataset',
     'project_path': None,
     'radiometric_calibration': 'opensfm',
@@ -563,6 +564,16 @@ def config(argv=None, parser=None):
                         nargs=0,
                         default=False,
                         help='Geometric estimates improve the accuracy of the point cloud by computing geometrically consistent depthmaps but may not be usable in larger datasets. This flag disables geometric estimates. '
+                             'Default: %(default)s')
+
+    parser.add_argument('--pc-depth-tries',
+                        metavar='<positive integer>',
+                        action=StoreValue,
+                        type=int,
+                        default=2,
+                        help='Number of random depths to try for each pixel, in each pass over a depthmap. '
+                             'Lower is faster, but the point cloud gets noisier, mostly around trees and edges. '
+                             'Higher is slower and slightly more accurate. Only used when processing on the CPU. '
                              'Default: %(default)s')
 
     parser.add_argument('--smrf-scalar',
