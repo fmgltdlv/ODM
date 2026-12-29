@@ -74,6 +74,11 @@ def run(cmd, env_paths=[context.superbuild_bin_path], env_vars={}, packages_path
         log.ODM_INFO('running %s' % cmd)
     env = os.environ.copy()
 
+    # OpenCV lets OpenMP lower the number of threads if the computer was busy.
+    # On Linux that is the load of the last 15 minutes, which includes our own steps
+    # and previous jobs, so programs could end up using a single thread.
+    env.setdefault('OPENCV_FOR_OPENMP_DYNAMIC_DISABLE', '1')
+
     sep = ":"
     if sys.platform == 'win32':
         sep = ";"
