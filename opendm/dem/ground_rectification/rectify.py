@@ -1,12 +1,12 @@
 import argparse
 import numpy as np
 from os import path
-from sklearn.neighbors import BallTree
 from sklearn.linear_model import RANSACRegressor
 from .extra_dimensions.distance_dimension import DistanceDimension
 from .extra_dimensions.partition_dimension import PartitionDimension
 from .extra_dimensions.extended_dimension import ExtendedDimension
 from .grid.builder import build_grid
+from .grid.index import CellIndex
 from .bounds.utils import calculate_convex_hull_bounds
 from .io.las_io import read_cloud, write_cloud
 from .partition.selector import select_partition_plan
@@ -61,7 +61,8 @@ def extend_cloud(point_cloud, plan, distance, min_points, min_area):
     bounds = calculate_convex_hull_bounds(ground_cloud.get_xy())
 
     # Generate a grid of 2D points inside the bounds, with a distance of 'distance' between them
-    grid_2d = build_grid(bounds, ground_cloud, distance)
+    index = CellIndex(ground_cloud.get_xy(), distance)
+    grid_2d = build_grid(bounds, ground_cloud, distance, index)
 
     # Create a new point cloud
     grid_3d = PointCloud.with_xy(grid_2d)
@@ -70,7 +71,7 @@ def extend_cloud(point_cloud, plan, distance, min_points, min_area):
     partition_plan = select_partition_plan(plan, ground_cloud)
 
     # Execute the partition plan, and get all the partitions
-    partitions = partition_plan.execute(distance=distance, min_points=min_points, min_area=min_area, bounds=bounds)
+    partitions = partition_plan.execute(distance=distance, min_points=min_points, min_area=min_area, bounds=bounds, index=index)
 
     # Create dimensions
     partition_dimension = PartitionDimension('extend_partition')

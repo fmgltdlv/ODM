@@ -56,10 +56,10 @@ class BoxBounds(object):
         if isinstance(points, PointCloud):
             points = points.get_xy()
         (x_min, x_max, y_min, y_max) = self._corners
-        min = np.array([x_min, y_min])
-        max = np.array([x_max, y_max])
+        x, y = points[:, 0], points[:, 1]
 
-        return np.all(np.logical_and(min <= points, points <= max), axis=1)
+        # Much faster by column than along an axis
+        return (x_min <= x) & (x <= x_max) & (y_min <= y) & (y <= y_max)
 
     def center(self):
         (x_min, x_max, y_min, y_max) = self._corners

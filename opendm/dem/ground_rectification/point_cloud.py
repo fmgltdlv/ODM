@@ -75,10 +75,10 @@ class PointCloud:
         return self.extra_dimensions[name]
 
     def get_bounding_box(self):
-        [x_min, y_min] = np.amin(self.xy, axis=0)
-        [x_max, y_max] = np.amax(self.xy, axis=0)
-        z_min = min(self.z)
-        z_max = max(self.z)
+        x, y = self.xy[:, 0], self.xy[:, 1]
+        x_min, x_max, y_min, y_max = x.min(), x.max(), y.min(), y.max()
+        z_min = np.amin(self.z)
+        z_max = np.amax(self.z)
         return BoundingBox3D(x_min, x_max, y_min, y_max, z_min, z_max)
 
 

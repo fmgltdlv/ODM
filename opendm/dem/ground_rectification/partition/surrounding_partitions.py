@@ -1,11 +1,11 @@
 from sklearn.cluster import DBSCAN
-from sklearn.neighbors import BallTree
 import numpy as np
 import math
 
 from ..bounds.utils import box_from_cloud, calculate_convex_hull_bounds
 from ..bounds.types import BoxBounds
 from ..grid.builder import build_grid
+from ..grid.index import CellIndex
 from ..point_cloud import PointCloud
 from .partition_plan import PartitionPlan, Partition
 
@@ -18,8 +18,7 @@ class SurroundingPartitions(PartitionPlan):
     def __init__(self, point_cloud):
         super(SurroundingPartitions, self).__init__()
         self.point_cloud = point_cloud
-        self.chebyshev_ball_tree = BallTree(point_cloud.xy, metric='chebyshev')
-        self.manhattan_ball_tree = BallTree(point_cloud.xy, metric='manhattan')
+        self.index = None
 
     def execute(self, **kwargs):
         distance = kwargs['distance'] if 'distance' in kwargs else DEFAULT_DISTANCE
@@ -27,8 +26,13 @@ class SurroundingPartitions(PartitionPlan):
         min_points = kwargs['min_points']
         min_area = kwargs['min_area']
 
+        # Can be shared, if the grid was built from the same points
+        self.index = kwargs.get('index')
+        if self.index is None:
+            self.index = CellIndex(self.point_cloud.get_xy(), distance)
+
         result = ExecutionResult(self.point_cloud.len())
-        grid = build_grid(bounds, self.point_cloud, distance)
+        grid = build_grid(bounds, self.point_cloud, distance, self.index)
 
         if grid.shape[0] >= 1:
             db = DBSCAN(eps=distance + EPSILON, min_samples=1, metric='manhattan', n_jobs=-1).fit(grid)
@@ -84,7 +88,7 @@ class SurroundingPartitions(PartitionPlan):
         return ratio > MIN_PERCENTAGE_OF_POINTS_IN_CONVEX_HULL
 
     def __find_cluster_neighbors(self, cluster_members, distance):
-        mask_per_point = self.manhattan_ball_tree.query_radius(cluster_members, distance * 3)
+        mask_per_point = self.index.query_radius(cluster_members, distance * 3)
         all_neighbor_mask = np.concatenate(mask_per_point)
         point_cloud_neighbors = self.point_cloud[all_neighbor_mask]
         return point_cloud_neighbors, all_neighbor_mask

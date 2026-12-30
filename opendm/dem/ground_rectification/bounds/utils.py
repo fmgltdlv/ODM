@@ -11,6 +11,6 @@ def box_from_point_and_size(center, width, height):
 
 def box_from_cloud(point_cloud):
     xy = point_cloud.get_xy()
-    [x_min, y_min] = np.amin(xy, axis=0)
-    [x_max, y_max] = np.amax(xy, axis=0)
+    x, y = xy[:, 0], xy[:, 1]
+    x_min, x_max, y_min, y_max = x.min(), x.max(), y.min(), y.max()
     return BoxBounds(x_min, x_max, y_min, y_max)
