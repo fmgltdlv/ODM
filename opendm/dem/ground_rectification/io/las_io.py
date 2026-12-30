@@ -8,7 +8,7 @@ import pdb
 import json
 
 def read_cloud(point_cloud_path):
-    pipeline = pdal.Pipeline('[{"type":"readers.las","filename":"%s"}]' % point_cloud_path)
+    pipeline = pdal.Pipeline(json.dumps([{"type": "readers.las", "filename": point_cloud_path}]))
     pipeline.execute()
 
     arrays = pipeline.arrays[0]
@@ -88,7 +88,8 @@ def write_cloud(metadata, point_cloud, output_point_cloud_path):
     safe_add_metadata(writer_pipeline, metadata, "offset_x")
     safe_add_metadata(writer_pipeline, metadata, "offset_y")
     safe_add_metadata(writer_pipeline, metadata, "offset_z")
-    safe_add_metadata(writer_pipeline, metadata, "a_srs", "spatialreference")
+    if metadata.get("spatialreference"): # Empty when not georeferenced
+        safe_add_metadata(writer_pipeline, metadata, "a_srs", "spatialreference")
     safe_add_metadata(writer_pipeline, metadata, "dataformat_id")
     safe_add_metadata(writer_pipeline, metadata, "system_id")
     safe_add_metadata(writer_pipeline, metadata, "software_id")
