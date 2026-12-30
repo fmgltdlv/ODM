@@ -3,10 +3,11 @@
 Status: **planned, nothing here is built yet.**
 
 The goal is for a dataset to finish on a computer with limited RAM, even if it
-takes longer, instead of failing halfway through. Two features work together:
+takes longer, instead of failing halfway through. Three features work together:
 
 1. **Memory saver**: do the same work, with less of it in memory at a time.
-2. **Automatic split-merge**: when that is not enough, process the dataset in parts.
+2. **Tiles with shared cameras**: solve the cameras once, then do the heavy steps in tiles.
+3. **Automatic split-merge**: when that is still not enough, process the dataset in parts.
 
 ## Where the memory goes today
 
@@ -65,9 +66,35 @@ Rules:
 - The log says what was changed, and why.
 - In Docker, the limit of the container counts, not the RAM of the computer.
 
-## Feature 2: automatic split-merge
+## Feature 2: tiles with shared cameras
 
-Used when the job would not fit even with the memory saver.
+Split-merge solves the cameras of each part separately, so each part can settle at a
+slightly different height. That is probably why the halves did not line up in our test.
+Instead, solve the cameras once for the whole dataset, and only do the later steps in
+tiles. All tiles then use the same camera positions, and memory should depend mostly on the
+size of a tile, not on the size of the dataset.
+
+| Step | Needs everything at once? | What to do |
+|---|---|---|
+| Solving the cameras | Yes, each photo depends on its neighbors across the whole site | Keep it whole. It works on matched points, not on photos: opensfm stayed below 5 GB after feature extraction with 204 photos |
+| Depth maps | No, a photo only needs its neighbors | Already done per photo |
+| Merging the depth maps | No, only nearby photos see the same points | Tiles with overlap. OpenMVS already has a tiling mode, which ODM only uses after running out of memory |
+| Meshing | No, but the surface is fitted, and simplified, as a whole | Tiles with overlap, cut in the middle of it. `--orthophoto-direct` does not need this step |
+| Texturing | Partly, the colors are evened out between all photos | To look into. `--orthophoto-direct` does not need this step |
+| DEMs, orthophoto | No | Mostly done in tiles already |
+
+- The size of the tiles comes from the estimate (step 3 below), and they are processed one
+  at a time.
+- Start with `--orthophoto-direct`: it skips the two steps that are hardest to tile.
+- Risk: visible seams. Points, heights and colors have to match where tiles meet. Compare
+  with a run without tiles, along the seams and elsewhere.
+- Limit: the memory for solving the cameras still grows with the number of photos. Step 1
+  has to show from how many photos on that matters.
+
+## Feature 3: automatic split-merge
+
+Used when the job would not fit even with the memory saver and tiles, most likely because
+there are too many photos to solve the cameras at once.
 
 - The split happens right after the photos are loaded, so the need has to be estimated from
   the number of photos, their size and the options. It cannot start halfway through a job.
@@ -88,8 +115,10 @@ turn it on without the user asking for it.
 3. **Estimate.** Write one function that predicts the peak of each stage from the number of
    photos, their size, the threads and the options. Test it against the measurements.
 4. **Memory saver.** Add the option, one stage at a time.
-5. **Fix the height difference** between submodels.
-6. **Automatic split-merge.**
+5. **Tiles with shared cameras**, first for the point cloud with `--orthophoto-direct`, then
+   for meshing.
+6. **Fix the height difference** between submodels.
+7. **Automatic split-merge.**
 
 ## When it is done
 
@@ -97,6 +126,8 @@ turn it on without the user asking for it.
   look into once there are measurements.
 - With the same dataset, the memory saver gives an orthophoto as close to the normal one as
   two normal runs are to each other.
+- Tiles do not leave visible seams, and heights where they meet differ no more than between
+  two normal runs.
 - With enough RAM, nothing gets slower.
 
 ## Packaging it for limited hardware
@@ -113,8 +144,7 @@ code, only `settings.yaml` and `innosetup.iss`.
 
 To check for either of them:
 
-- `innosetup.iss` copies only some of the files in `scripts`, and `early_features.py` is
-  not one of them yet.
+- `innosetup.iss` copies only some of the files in `scripts`. Add new ones to it.
 - The programs built with AVX need the SSE version next to them, as older computers are
   the ones more likely to have little memory.
 - Test on a real computer with 8 or 16 GB, and not only with a memory limit.
