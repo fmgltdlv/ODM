@@ -52,6 +52,7 @@ Source: "scripts\console.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "VERSION"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "scripts\run.bat"; DestDir: "{app}"; Flags: ignoreversion
+Source: "scripts\early_features.py"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "run.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "settings.yaml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "scripts\win32env.bat"; DestDir: "{app}"; Flags: ignoreversion

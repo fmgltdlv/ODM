@@ -146,7 +146,7 @@ def add_raster_meta_tags(raster, reconstruction, tree, embed_gcp_meta=True):
 
                     ds = gdal.Open(raster)
                     if ds is not None:
-                        if ds.GetMetadata('xml:GROUND_CONTROL_POINTS') is None or self.rerun():
+                        if ds.GetMetadata('xml:GROUND_CONTROL_POINTS') is None:
                             ds.SetMetadata(gcp_xml, 'xml:GROUND_CONTROL_POINTS')
                             ds = None
                             log.ODM_INFO("Wrote xml:GROUND_CONTROL_POINTS metadata to %s" % raster)
