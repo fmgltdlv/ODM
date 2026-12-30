@@ -24,7 +24,7 @@ def classify(point_cloud, max_threads=8):
             else:
                 log.ODM_WARNING("Cannot classify using OpenPointClass (no output generated)")
         else:
-            log.ODM_WARNING("Cannot download/access model from %s" % (model_url))
+            log.ODM_WARNING("Cannot classify using OpenPointClass (the AI model is not available)")
 
     except Exception as e:
         log.ODM_WARNING("Cannot classify using OpenPointClass: %s" % str(e))

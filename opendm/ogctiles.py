@@ -92,8 +92,9 @@ def build_pointcloud(input_pointcloud, output_path, max_concurrency, rerun=False
         kwargs = {
             'input': entwine_output,
             'output': output_path,
+            'threads': max_concurrency,
         }
-        system.run('entwine convert -i "{input}" -o "{output}"'.format(**kwargs))
+        system.run('entwine convert --threads {threads} -i "{input}" -o "{output}"'.format(**kwargs))
 
         for d in [tmpdir, entwine_output]:
             if os.path.isdir(d):
