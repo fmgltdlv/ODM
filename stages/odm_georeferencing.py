@@ -22,6 +22,7 @@ from opendm.multispectral import get_primary_band_name
 from opendm.osfm import OSFMContext
 from stages.odm_report import start_point_cloud_statistics
 from opendm.boundary import as_polygon, export_to_bounds_files
+from opendm.ogctiles import start_model_tiles, start_point_cloud_tiles
 from opendm.align import compute_alignment_matrix, transform_point_cloud, transform_obj
 from opendm.utils import np_to_json
 
@@ -341,11 +342,17 @@ class ODMGeoreferencingStage(types.ODM_Stage):
                 if os.path.isfile(export_path):
                     os.remove(export_path)
             else:
-                point_cloud.post_point_cloud_steps(args, tree, self.rerun())
+                start_model_tiles(args, tree, outputs)
+                point_cloud.post_point_cloud_steps(args, tree, self.rerun(), outputs)
+                start_point_cloud_tiles(args, tree, outputs)
                 start_point_cloud_statistics(args, tree, reconstruction, outputs)
         else:
             log.ODM_WARNING('Found a valid georeferenced model in: %s'
                             % tree.odm_georeferencing_model_laz)
+
+            if io.file_exists(point_cloud.exports_pending_file(tree)):
+                log.ODM_WARNING("The point cloud exports did not finish on the previous run, creating them again")
+                point_cloud.export_to_formats(args, tree, True, outputs)
 
         if args.optimize_disk_space and io.file_exists(tree.odm_georeferencing_model_laz) and io.file_exists(tree.filtered_point_cloud):
             os.remove(tree.filtered_point_cloud)

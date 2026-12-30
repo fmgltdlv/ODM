@@ -8,17 +8,14 @@ from opendm import io
 from opendm import log
 from opendm import system
 from opendm.entwine import build_entwine
+from opendm.concurrency import has_memory_for, run_side_by_side, start_background_task, wait_for_background_task
 import fiona
 from shapely.geometry import shape
 
-def build_textured_model(input_obj, output_path, reference_lla = None, model_bounds_file=None, rerun=False):
+def build_textured_model(input_obj, output_path, reference_lla = None, model_bounds_file=None):
     if not os.path.isfile(input_obj):
         log.ODM_WARNING("No input OBJ file to process")
         return
-
-    if rerun and io.dir_exists(output_path):
-        log.ODM_WARNING("Removing previous 3D tiles directory: %s" % output_path)
-        shutil.rmtree(output_path)
 
     log.ODM_INFO("Generating OGC 3D Tiles textured model")
     lat = lon = alt = 0
@@ -65,18 +62,15 @@ def build_textured_model(input_obj, output_path, reference_lla = None, model_bou
             'alt': alt,
         }
         system.run('Obj2Tiles "{input}" "{output}" --divisions {divisions} --lat {lat} --lon {lon} --alt {alt} '.format(**kwargs))
+        return True
 
     except Exception as e:
         log.ODM_WARNING("Cannot build 3D tiles textured model: %s" % str(e))
 
-def build_pointcloud(input_pointcloud, output_path, max_concurrency, rerun=False):
+def build_pointcloud(input_pointcloud, output_path, max_concurrency):
     if not os.path.isfile(input_pointcloud):
         log.ODM_WARNING("No input point cloud file to process")
         return
-
-    if rerun and io.dir_exists(output_path):
-        log.ODM_WARNING("Removing previous 3D tiles directory: %s" % output_path)
-        shutil.rmtree(output_path)
 
     log.ODM_INFO("Generating OGC 3D Tiles point cloud")
     
@@ -99,38 +93,92 @@ def build_pointcloud(input_pointcloud, output_path, max_concurrency, rerun=False
         for d in [tmpdir, entwine_output]:
             if os.path.isdir(d):
                 shutil.rmtree(d)
+        return True
     except Exception as e:
         log.ODM_WARNING("Cannot build 3D tiles point cloud: %s" % str(e))
 
 
-def build_3dtiles(args, tree, reconstruction, rerun=False):
-    tiles_output_path = tree.ogc_tiles
-    model_output_path = os.path.join(tiles_output_path, "model")
-    pointcloud_output_path = os.path.join(tiles_output_path, "pointcloud")
+def build_in_place(build, output_path, rerun):
+    """
+    Build a directory of tiles under a temporary name, so that one with
+    the final name is always complete
+    """
+    if os.path.isdir(output_path):
+        if not rerun:
+            log.ODM_WARNING("OGC 3D Tiles %s already generated" % output_path)
+            return
+        shutil.rmtree(output_path)
 
-    if rerun and os.path.exists(tiles_output_path):
-        shutil.rmtree(tiles_output_path)
-    
-    if not os.path.isdir(tiles_output_path):
-        os.mkdir(tiles_output_path)
+    partial_path = output_path + ".partial"
+    if os.path.isdir(partial_path):
+        shutil.rmtree(partial_path)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    # Model 
+    if build(partial_path):
+        os.rename(partial_path, output_path)
+    elif os.path.isdir(partial_path):
+        shutil.rmtree(partial_path)
 
-    if not os.path.isdir(model_output_path) or rerun:
-        reference_lla = os.path.join(tree.opensfm, "reference_lla.json")
-        model_bounds_file = os.path.join(tree.odm_georeferencing, 'odm_georeferenced_model.bounds.gpkg')
 
-        input_obj = os.path.join(tree.odm_texturing, tree.odm_textured_model_obj)
-        if not os.path.isfile(input_obj):
-            input_obj = os.path.join(tree.odm_25dtexturing, tree.odm_textured_model_obj)
+def build_model_tiles(tree, rerun=False):
+    reference_lla = os.path.join(tree.opensfm, "reference_lla.json")
+    model_bounds_file = os.path.join(tree.odm_georeferencing, 'odm_georeferenced_model.bounds.gpkg')
 
-        build_textured_model(input_obj, model_output_path, reference_lla, model_bounds_file, rerun)
+    input_obj = os.path.join(tree.odm_texturing, tree.odm_textured_model_obj)
+    if not os.path.isfile(input_obj):
+        input_obj = os.path.join(tree.odm_25dtexturing, tree.odm_textured_model_obj)
+
+    build_in_place(lambda path: build_textured_model(input_obj, path, reference_lla, model_bounds_file),
+                   os.path.join(tree.ogc_tiles, "model"), rerun)
+
+
+def build_point_cloud_tiles(args, tree, rerun=False):
+    build_in_place(lambda path: build_pointcloud(tree.odm_georeferencing_model_laz, path, args.max_concurrency),
+                   os.path.join(tree.ogc_tiles, "pointcloud"), rerun)
+
+
+def can_start_early(args, tree):
+    """
+    Can the tiles be created while the stages before the last one are processed?
+    """
+    return (getattr(args, '3d_tiles') and args.rerun is None and args.end_with == 'odm_postprocess'
+        and has_memory_for(tree.odm_georeferencing_model_laz, 3))
+
+
+def rerun_3dtiles(args):
+    return args.rerun_all or (args.rerun_from is not None and 'odm_postprocess' in args.rerun_from)
+
+
+def start_model_tiles(args, tree, outputs):
+    """
+    Once the textured models are final
+    """
+    if can_start_early(args, tree):
+        outputs['3d_tiles_model_started'] = True
+        start_background_task(outputs, '3d_tiles_model', lambda: build_model_tiles(tree, rerun_3dtiles(args)))
+
+
+def start_point_cloud_tiles(args, tree, outputs):
+    """
+    Once the point cloud is final
+    """
+    if can_start_early(args, tree):
+        outputs['3d_tiles_pointcloud_started'] = True
+        start_background_task(outputs, '3d_tiles_pointcloud', lambda: build_point_cloud_tiles(args, tree, rerun_3dtiles(args)))
+
+
+def build_3dtiles(args, tree, outputs, rerun=False):
+    tasks = []
+    if not outputs.pop('3d_tiles_model_started', False):
+        tasks.append(lambda: build_model_tiles(tree, rerun))
+    if not outputs.pop('3d_tiles_pointcloud_started', False):
+        tasks.append(lambda: build_point_cloud_tiles(args, tree, rerun))
+
+    if has_memory_for(tree.odm_georeferencing_model_laz, 2):
+        run_side_by_side(tasks)
     else:
-        log.ODM_WARNING("OGC 3D Tiles model %s already generated" % model_output_path)
+        for task in tasks:
+            task()
 
-    # Point cloud
-    
-    if not os.path.isdir(pointcloud_output_path) or rerun:
-        build_pointcloud(tree.odm_georeferencing_model_laz, pointcloud_output_path, args.max_concurrency, rerun)
-    else:
-        log.ODM_WARNING("OGC 3D Tiles model %s already generated" % model_output_path)
+    wait_for_background_task(outputs, '3d_tiles_model')
+    wait_for_background_task(outputs, '3d_tiles_pointcloud')

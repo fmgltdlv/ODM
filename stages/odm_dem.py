@@ -1,10 +1,11 @@
-import os, json, math
-from shutil import copyfile
+import os, json, math, shutil
+from functools import partial
 
 from opendm import io
 from opendm import log
 from opendm import system
 from opendm import context
+from opendm import concurrency
 from opendm import types
 from opendm import gsd
 from opendm.dem import commands, utils
@@ -45,8 +46,7 @@ class ODMDEMStage(types.ODM_Stage):
         if not io.dir_exists(odm_dem_root):
             system.mkdir_p(odm_dem_root)
 
-        progress = 20
-        self.update_progress(progress)
+        self.update_progress(20)
 
         # Do we need to process anything here?
         if (args.dsm or args.dtm) and pc_model_found:
@@ -64,7 +64,13 @@ class ODMDEMStage(types.ODM_Stage):
 
                 radius_steps = commands.get_dem_radius_steps(tree.filtered_point_cloud_stats, args.dem_gapfill_steps, resolution)
 
-                for product in products:
+                def create_product(product):
+                    # Products can be created at the same time, keep their temporary files apart
+                    workdir = os.path.join(odm_dem_root, "%s-tmp" % product)
+                    if io.dir_exists(workdir):
+                        shutil.rmtree(workdir)
+                    system.mkdir_p(workdir)
+
                     commands.create_dem(
                             dem_input,
                             product,
@@ -72,12 +78,15 @@ class ODMDEMStage(types.ODM_Stage):
                             radiuses=list(map(str, radius_steps)),
                             gapfill=args.dem_gapfill_steps > 0,
                             outdir=odm_dem_root,
+                            workdir=workdir,
                             resolution=resolution / 100.0,
                             decimation=args.dem_decimation,
                             max_workers=args.max_concurrency,
                             with_euclidean_map=args.dem_euclidean_map,
                             max_tiles=None if reconstruction.has_geotagged_photos() else math.ceil(len(reconstruction.photos) / 2)
                         )
+
+                    shutil.rmtree(workdir)
 
                     dem_geotiff_path = os.path.join(odm_dem_root, "{}.tif".format(product))
                     bounds_file_path = os.path.join(tree.odm_georeferencing, 'odm_georeferenced_model.bounds.gpkg')
@@ -100,8 +109,14 @@ class ODMDEMStage(types.ODM_Stage):
                     elif make_tiles:
                         make_tiles()
 
-                    progress += 40
-                    self.update_progress(progress)
+                tasks = [partial(create_product, product) for product in products]
+                if concurrency.has_memory_for(dem_input, len(tasks)):
+                    concurrency.run_side_by_side(tasks)
+                else:
+                    for task in tasks:
+                        task()
+
+                self.update_progress(100)
             else:
                 log.ODM_WARNING('Found existing outputs in: %s' % odm_dem_root)
         else:

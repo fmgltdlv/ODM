@@ -70,13 +70,18 @@ error = None
 def create_dem(input_point_cloud, dem_type, output_type='max', radiuses=['0.56'], gapfill=True,
                 outdir='', resolution=0.1, max_workers=1, max_tile_size=2048,
                 decimation=None, with_euclidean_map=False,
-                apply_smoothing=True, max_tiles=None):
-    """ Create DEM from multiple radii, and optionally gapfill """
+                apply_smoothing=True, max_tiles=None, workdir=None):
+    """
+    Create DEM from multiple radii, and optionally gapfill
+    :param workdir: directory for temporary files, if other DEMs are created in outdir at the same time
+    """
+    if workdir is None:
+        workdir = outdir
     
     start = datetime.now()
     kwargs = {
         'input': input_point_cloud,
-        'outdir': outdir,
+        'outdir': workdir,
         'outputType': output_type,
         'radiuses': ",".join(map(str, radiuses)),
         'resolution': resolution,
@@ -102,7 +107,7 @@ def create_dem(input_point_cloud, dem_type, output_type='max', radiuses=['0.56']
 
     # Fetch tiles
     tiles = []
-    for p in glob.glob(os.path.join(os.path.abspath(outdir), "*.tif")):
+    for p in glob.glob(os.path.join(os.path.abspath(workdir), "*.tif")):
         filename = os.path.basename(p)
         m = re.match(r"^r([\d\.]+)_x\d+_y\d+\.tif", filename)
         if m is not None:
@@ -117,18 +122,18 @@ def create_dem(input_point_cloud, dem_type, output_type='max', radiuses=['0.56']
     tiles.sort(key=lambda t: float(t['radius']), reverse=True)
 
     # Create virtual raster
-    tiles_vrt_path = os.path.abspath(os.path.join(outdir, "tiles.vrt"))
-    tiles_file_list = os.path.abspath(os.path.join(outdir, "tiles_list.txt"))
+    tiles_vrt_path = os.path.abspath(os.path.join(workdir, "tiles.vrt"))
+    tiles_file_list = os.path.abspath(os.path.join(workdir, "tiles_list.txt"))
     with open(tiles_file_list, 'w') as f:
         for t in tiles:
             f.write(t['filename'] + '\n')
 
     run('gdalbuildvrt -input_file_list "%s" "%s" ' % (tiles_file_list, tiles_vrt_path))
 
-    merged_vrt_path = os.path.abspath(os.path.join(outdir, "merged.vrt"))
-    geotiff_small_path = os.path.abspath(os.path.join(outdir, 'tiles.small.tif'))
-    geotiff_small_filled_path = os.path.abspath(os.path.join(outdir, 'tiles.small_filled.tif'))
-    geotiff_path = os.path.abspath(os.path.join(outdir, 'tiles.tif'))
+    merged_vrt_path = os.path.abspath(os.path.join(workdir, "merged.vrt"))
+    geotiff_small_path = os.path.abspath(os.path.join(workdir, 'tiles.small.tif'))
+    geotiff_small_filled_path = os.path.abspath(os.path.join(workdir, 'tiles.small_filled.tif'))
+    geotiff_path = os.path.abspath(os.path.join(workdir, 'tiles.tif'))
 
     # Build GeoTIFF
     kwargs = {

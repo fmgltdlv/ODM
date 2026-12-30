@@ -1,16 +1,71 @@
 import os, sys, shutil, tempfile, math, json
+import numpy as np
 from opendm import system
 from opendm import log
 from opendm import context
 from opendm.system import run
 from opendm import entwine
 from opendm import io
-from opendm.concurrency import parallel_map
+from opendm.concurrency import parallel_map, run_side_by_side, start_background_task, has_memory_for
 from opendm.utils import double_quote
 from opendm.boundary import as_polygon, as_geojson
 from opendm.dem.pdal import run_pipeline
 from opendm.opc import classify
 from opendm.dem import commands
+
+def export_points_with_normals(input_ply, output_file, chunk_size=5000000):
+    """
+    Write only the positions and normals of a binary PLY point cloud, as the plain
+    list of floats that PoissonRecon reads from .bnpts files
+    :return False, without writing anything, if the point cloud is stored in another way
+    """
+    types = {'char': 'i1', 'int8': 'i1', 'uchar': 'u1', 'uint8': 'u1', 'short': '<i2', 'int16': '<i2',
+             'ushort': '<u2', 'uint16': '<u2', 'int': '<i4', 'int32': '<i4', 'uint': '<u4', 'uint32': '<u4',
+             'float': '<f4', 'float32': '<f4', 'double': '<f8', 'float64': '<f8'}
+    fields = ('x', 'y', 'z', 'nx', 'ny', 'nz')
+
+    with open(input_ply, 'rb') as f:
+        if f.readline().strip() != b'ply':
+            return False
+
+        binary = False
+        elements = []
+        properties = []
+        while True:
+            line = f.readline()
+            if not line:
+                return False
+            words = line.decode('utf-8', errors='replace').split()
+            if not words:
+                continue
+            if words[0] == 'end_header':
+                break
+            elif words[0] == 'format':
+                binary = words[1] == 'binary_little_endian'
+            elif words[0] == 'element':
+                elements.append((words[1], int(words[2])))
+            elif words[0] == 'property' and len(elements) == 1:
+                if words[1] not in types:
+                    return False
+                properties.append((words[2], types[words[1]]))
+        header_size = f.tell()
+
+    if not binary or not elements or elements[0][0] != 'vertex' or elements[0][1] == 0:
+        return False
+    if any(name not in dict(properties) for name in fields):
+        return False
+
+    points = np.memmap(input_ply, dtype=np.dtype(properties), mode='r', offset=header_size, shape=(elements[0][1],))
+    with open(output_file, 'wb') as out:
+        for start in range(0, len(points), chunk_size):
+            chunk = points[start:start + chunk_size]
+            values = np.empty((len(chunk), len(fields)), dtype='<f4')
+            for i, name in enumerate(fields):
+                values[:, i] = chunk[name]
+            values.tofile(out)
+
+    return True
+
 
 def ply_info(input_ply):
     if not os.path.exists(input_ply):
@@ -339,7 +394,11 @@ def merge_ply(input_point_cloud_files, output_file, dims=None):
 
     system.run(' '.join(cmd))
 
-def post_point_cloud_steps(args, tree, rerun=False):
+def post_point_cloud_steps(args, tree, rerun=False, outputs=None):
+    """
+    :param outputs: if set, the point cloud is also exported to other formats while the
+        following stages are processed
+    """
     # Classify and rectify before generating derivate files
     if args.pc_classify:
         pc_classify_marker = os.path.join(tree.odm_georeferencing, 'pc_classify_done.txt')
@@ -366,8 +425,20 @@ def post_point_cloud_steps(args, tree, rerun=False):
     if args.pc_rectify:
         commands.rectify(tree.odm_georeferencing_model_laz)
 
-    # XYZ point cloud output
-    if args.pc_csv:
+    export_to_formats(args, tree, rerun, outputs)
+
+
+def exports_pending_file(tree):
+    # Left behind if a run is interrupted before the exports are done
+    return os.path.join(tree.odm_georeferencing, 'exports_pending.txt')
+
+
+def export_to_formats(args, tree, rerun=False, outputs=None):
+    """
+    Export the finished point cloud to the other formats that were asked for
+    """
+    def export_csv():
+        # XYZ point cloud output
         log.ODM_INFO("Creating CSV file (XYZ format)")
         
         if not io.file_exists(tree.odm_georeferencing_xyz_file) or rerun:
@@ -381,8 +452,8 @@ def post_point_cloud_steps(args, tree, rerun=False):
         else:
             log.ODM_WARNING("Found existing CSV file %s" % tree.odm_georeferencing_xyz_file)
 
-    # LAS point cloud output
-    if args.pc_las:
+    def export_las():
+        # LAS point cloud output
         log.ODM_INFO("Creating LAS file")
         
         if not io.file_exists(tree.odm_georeferencing_model_las) or rerun:
@@ -393,14 +464,41 @@ def post_point_cloud_steps(args, tree, rerun=False):
         else:
             log.ODM_WARNING("Found existing LAS file %s" % tree.odm_georeferencing_model_las)
 
-    # EPT point cloud output
-    if args.pc_ept:
+    def export_ept():
+        # EPT point cloud output
         log.ODM_INFO("Creating Entwine Point Tile output")
         entwine.build([tree.odm_georeferencing_model_laz], tree.entwine_pointcloud, max_concurrency=args.max_concurrency, rerun=rerun)
 
-    # COPC point clouds
-    if args.pc_copc:
+    def export_copc():
+        # COPC point clouds
         log.ODM_INFO("Creating Cloud Optimized Point Cloud (COPC)")
 
         copc_output = io.related_file_path(tree.odm_georeferencing_model_laz, postfix=".copc")
         entwine.build_copc([tree.odm_georeferencing_model_laz], copc_output, convert_rgb_8_to_16=True)
+
+    exports = []
+    if args.pc_csv: exports.append(export_csv)
+    if args.pc_las: exports.append(export_las)
+    if args.pc_ept: exports.append(export_ept)
+    if args.pc_copc: exports.append(export_copc)
+
+    if len(exports) == 0:
+        return
+
+    if not has_memory_for(tree.odm_georeferencing_model_laz, len(exports)):
+        for export in exports:
+            export()
+        return
+
+    pending_file = exports_pending_file(tree)
+    io.touch(pending_file)
+
+    def export_all():
+        run_side_by_side(exports)
+        if os.path.isfile(pending_file):
+            os.remove(pending_file)
+
+    if outputs is not None:
+        start_background_task(outputs, 'point_cloud_exports', export_all)
+    else:
+        export_all()

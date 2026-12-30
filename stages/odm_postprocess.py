@@ -3,6 +3,7 @@ import os
 from opendm import io
 from opendm import log
 from opendm import types
+from opendm import concurrency
 from opendm.utils import copy_paths, get_processing_results_paths
 from opendm.ogctiles import build_3dtiles
 
@@ -14,9 +15,11 @@ class ODMPostProcess(types.ODM_Stage):
         log.ODM_INFO("Post Processing")
 
         if getattr(args, '3d_tiles'):
-            build_3dtiles(args, tree, reconstruction, self.rerun())
+            build_3dtiles(args, tree, outputs, self.rerun())
 
         if args.copy_to:
+            # Everything has to be finished before it is copied
+            concurrency.wait_for_background_task(outputs)
             try:
                 copy_paths([os.path.join(args.project_path, p) for p in get_processing_results_paths()], args.copy_to, self.rerun())
             except Exception as e:

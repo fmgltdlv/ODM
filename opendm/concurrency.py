@@ -27,6 +27,14 @@ def get_max_memory_mb(minimum = 100, use_at_most = 0.5):
     """
     return max(minimum, (virtual_memory().available / 1024 / 1024) * use_at_most)
 
+def has_memory_for(point_cloud, tasks):
+    """
+    Is there enough free memory to run tasks that load a compressed point cloud (.laz) side by side?
+    This is a cautious estimate, points take up to about 20 times more space in memory.
+    """
+    size = os.path.getsize(point_cloud) if os.path.isfile(point_cloud) else 0
+    return virtual_memory().available > tasks * (size * 20 + 2 * 1024 ** 3)
+
 def get_total_memory():
     return virtual_memory().total
 
