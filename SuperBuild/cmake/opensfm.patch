@@ -1,5 +1,5 @@
 diff --git a/bin/opensfm_main.py b/bin/opensfm_main.py
-index b91abcf9..800dd7c4 100755
+index b91abcf..800dd7c 100644
 --- a/bin/opensfm_main.py
 +++ b/bin/opensfm_main.py
 @@ -24,7 +24,7 @@ def create_default_dataset_context(
@@ -12,7 +12,7 @@ index b91abcf9..800dd7c4 100755
          dataset_choices=["opensfm"],
      )
 diff --git a/opensfm/actions/compute_statistics.py b/opensfm/actions/compute_statistics.py
-index 16e6cce6..8f214955 100644
+index 16e6cce..8f21495 100644
 --- a/opensfm/actions/compute_statistics.py
 +++ b/opensfm/actions/compute_statistics.py
 @@ -9,15 +9,20 @@ from opensfm.dataset import DataSet
@@ -39,7 +39,7 @@ index 16e6cce6..8f214955 100644
  
      output_path = os.path.join(data.data_path, "stats")
 diff --git a/opensfm/actions/export_visualsfm.py b/opensfm/actions/export_visualsfm.py
-index 11976711..0155a3d8 100644
+index 1197671..0155a3d 100644
 --- a/opensfm/actions/export_visualsfm.py
 +++ b/opensfm/actions/export_visualsfm.py
 @@ -121,8 +121,11 @@ def export(
@@ -56,7 +56,7 @@ index 11976711..0155a3d8 100644
  
  def image_path(image: str, udata: UndistortedDataSet) -> str:
 diff --git a/opensfm/align.py b/opensfm/align.py
-index 43cd3550..3b4615c0 100644
+index 43cd355..3b4615c 100644
 --- a/opensfm/align.py
 +++ b/opensfm/align.py
 @@ -62,8 +62,7 @@ def apply_similarity(
@@ -70,7 +70,7 @@ index 43cd3550..3b4615c0 100644
      # Align rig instances
      for rig_instance in reconstruction.rig_instances.values():
 diff --git a/opensfm/commands/__init__.py b/opensfm/commands/__init__.py
-index dc201005..a172cb02 100644
+index dc20100..a172cb0 100644
 --- a/opensfm/commands/__init__.py
 +++ b/opensfm/commands/__init__.py
 @@ -1,80 +1,64 @@
@@ -210,7 +210,7 @@ index dc201005..a172cb02 100644
 +        return import_module("." + name, __name__)
 +    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/opensfm/commands/compute_statistics.py b/opensfm/commands/compute_statistics.py
-index 0117a93a..d81c98a7 100644
+index 0117a93..d81c98a 100644
 --- a/opensfm/commands/compute_statistics.py
 +++ b/opensfm/commands/compute_statistics.py
 @@ -12,7 +12,8 @@ class Command(command.CommandBase):
@@ -233,7 +233,7 @@ index 0117a93a..d81c98a7 100644
 +            help="Name of the reconstruction file to use. Default: reconstruction.json",
 +        )
 diff --git a/opensfm/context.py b/opensfm/context.py
-index e39c0282..691e6439 100644
+index e39c028..691e643 100644
 --- a/opensfm/context.py
 +++ b/opensfm/context.py
 @@ -53,11 +53,12 @@ def parallel_map(
@@ -251,7 +251,7 @@ index e39c0282..691e6439 100644
      num_proc = min(num_proc, len(args))
      if num_proc <= 1:
 diff --git a/opensfm/dataset.py b/opensfm/dataset.py
-index ae88572d..cd30ea4d 100644
+index ae88572..cd30ea4 100644
 --- a/opensfm/dataset.py
 +++ b/opensfm/dataset.py
 @@ -382,7 +382,8 @@ class DataSet(DataSetBase):
@@ -289,7 +289,7 @@ index ae88572d..cd30ea4d 100644
  
  def invent_reference_from_gps_and_gcp(
 diff --git a/opensfm/features.py b/opensfm/features.py
-index aaa551c5..53e495fb 100644
+index aaa551c..53e495f 100644
 --- a/opensfm/features.py
 +++ b/opensfm/features.py
 @@ -359,6 +359,73 @@ def _in_mask(point: NDArray, width: int, height: int, mask: NDArray) -> bool:
@@ -389,7 +389,7 @@ index aaa551c5..53e495fb 100644
      if desc is not None:
          if config["feature_root"]:
 diff --git a/opensfm/features_processing.py b/opensfm/features_processing.py
-index 2147d0c4..1c3d0708 100644
+index 2147d0c..8c14ad0 100644
 --- a/opensfm/features_processing.py
 +++ b/opensfm/features_processing.py
 @@ -48,11 +48,12 @@ ConsumerArgs = ProcessQueue
@@ -406,7 +406,32 @@ index 2147d0c4..1c3d0708 100644
      if mem_ceiling:
          ratio_use = data.config.get("mem_ratio") or 0.9
          mem_available = mem_ceiling * ratio_use
-@@ -106,7 +107,8 @@ def run_features_processing(data: DataSetBase, images: List[str], force: bool) -
+@@ -60,16 +61,17 @@ def run_features_processing(data: DataSetBase, images: List[str], force: bool) -
+             f"Planning to use {mem_available} MB of RAM (out of {mem_ceiling} MB RAM available) for both processing queue and parallel processing. Memory ratio is {ratio_use}."
+         )
+ 
+-        # 50% for the queue / 50% for parallel processing
+-        expected_mb = mem_available / 2
+-        expected_images = min(
+-            max_queue_size, int(expected_mb / average_image_size(data))
+-        )
++        # Each process needs room for the image it works on, and for two in the queue
++        image_size = average_image_size(data)
+         processing_size = average_processing_size(data)
+         logger.info(
+-            f"Scale-space expected size of a single image : {processing_size} MB"
++            f"Expected memory to process a single image : {processing_size} MB"
++        )
++        processes = min(
++            max(1, int(mem_available / (processing_size + 2 * image_size))), processes
+         )
+-        processes = min(max(1, int(expected_mb / processing_size)), processes)
++        queue_mb = mem_available - processes * processing_size
++        expected_images = min(max_queue_size, max(1, int(queue_mb / image_size)))
+     else:
+         expected_images = default_queue_size
+     logger.info(
+@@ -106,7 +108,8 @@ def run_features_processing(data: DataSetBase, images: List[str], force: bool) -
              )
          for _ in range(processes):
              arguments.append(("consumer", process_queue))
@@ -416,8 +441,34 @@ index 2147d0c4..1c3d0708 100644
  
  
  def average_image_size(data: DataSetBase) -> float:
+@@ -117,18 +120,14 @@ def average_image_size(data: DataSetBase) -> float:
+ 
+ 
+ def average_processing_size(data: DataSetBase) -> float:
+-    processing_size = data.config["feature_process_size"]
++    """Memory in MB to extract the features of an image, measured with SIFT.
+ 
+-    min_octave_size = 16  # from covdet.c
+-    octaveResolution = 3  # from covdet.c
+-    start_size = processing_size * processing_size * 4 / 1024 / 1024
+-    last_octave = math.floor(math.log2(processing_size / min_octave_size))
+-
+-    total_size = 0
+-    for _ in range(last_octave + 1):
+-        total_size += start_size * octaveResolution
+-        start_size /= 2
+-    return total_size
++    Most of it is for the scale space, which starts at twice the size of the
++    resized image. The rest is for copies of the original image.
++    """
++    processing_size = data.config["feature_process_size"]
++    resized_mb = processing_size * processing_size * 4 / 1024 / 1024
++    return 32 * resized_mb + 4 * average_image_size(data)
+ 
+ 
+ def is_high_res_panorama(
 diff --git a/opensfm/io.py b/opensfm/io.py
-index b9d04fdf..836b1008 100644
+index b9d04fd..836b100 100644
 --- a/opensfm/io.py
 +++ b/opensfm/io.py
 @@ -320,8 +320,12 @@ def reconstruction_from_json(obj: Dict[str, Any]) -> types.Reconstruction:
@@ -472,7 +523,7 @@ index b9d04fdf..836b1008 100644
          'dtype': image.dtype,
          'interleave': 'pixel',
 diff --git a/opensfm/matching.py b/opensfm/matching.py
-index 7784574a..fd629301 100644
+index 7784574..fd62930 100644
 --- a/opensfm/matching.py
 +++ b/opensfm/matching.py
 @@ -168,8 +168,12 @@ def match_images_with_pairs(
@@ -490,7 +541,7 @@ index 7784574a..fd629301 100644
          "Matched {} pairs {} in {} seconds ({} seconds/pair).".format(
              len(pairs),
 diff --git a/opensfm/reconstruction.py b/opensfm/reconstruction.py
-index de3d49e7..df02b7b3 100644
+index de3d49e..df02b7b 100644
 --- a/opensfm/reconstruction.py
 +++ b/opensfm/reconstruction.py
 @@ -99,6 +99,9 @@ def bundle_with_gcp_annealing(
@@ -521,7 +572,7 @@ index de3d49e7..df02b7b3 100644
  
  def grow_reconstruction(
 diff --git a/opensfm/src/lib/map/pymap.pyi b/opensfm/src/lib/map/pymap.pyi
-index 5c8952ab..bcc31557 100644
+index 5c8952a..bcc3155 100644
 --- a/opensfm/src/lib/map/pymap.pyi
 +++ b/opensfm/src/lib/map/pymap.pyi
 @@ -236,6 +236,9 @@ class Map:
@@ -568,7 +619,7 @@ index 5c8952ab..bcc31557 100644
      def get_observation_pool(self) -> object: ...
  
 diff --git a/opensfm/src/lib/map/python/pybind.cc b/opensfm/src/lib/map/python/pybind.cc
-index 635045c5..0ab8f8ad 100644
+index 635045c..0ab8f8a 100644
 --- a/opensfm/src/lib/map/python/pybind.cc
 +++ b/opensfm/src/lib/map/python/pybind.cc
 @@ -312,6 +312,35 @@ PYBIND11_MODULE(pymap, m) {
@@ -671,7 +722,7 @@ index 635045c5..0ab8f8ad 100644
             &map::Map::ClearObservationsAndLandmarks)
        .def("clean_landmarks_below_min_observations",
 diff --git a/opensfm/src/lib/map/src/tracks_manager.cc b/opensfm/src/lib/map/src/tracks_manager.cc
-index 1bc70fef..a87c7a86 100644
+index 1bc70fe..a87c7a8 100644
 --- a/opensfm/src/lib/map/src/tracks_manager.cc
 +++ b/opensfm/src/lib/map/src/tracks_manager.cc
 @@ -639,25 +639,44 @@ TracksManager::GetAllPairsConnectivity(
@@ -727,7 +778,7 @@ index 1bc70fef..a87c7a86 100644
  }
  
 diff --git a/opensfm/tracking.py b/opensfm/tracking.py
-index 08fbc082..1012da86 100644
+index 08fbc08..1012da8 100644
 --- a/opensfm/tracking.py
 +++ b/opensfm/tracking.py
 @@ -9,7 +9,8 @@ from numpy.typing import NDArray
