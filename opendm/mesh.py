@@ -158,6 +158,11 @@ def screened_poisson_reconstruction(inPointCloud, outMesh, depth = 8, samples = 
         log.ODM_WARNING("ppc64le platform detected, forcing single-threaded operation for PoissonRecon")
         threads = 1
 
+    # Colors are not used, and take time to read and to spread over the mesh
+    pointsWithNormals = os.path.join(tempdir, "points.bnpts")
+    if point_cloud.export_points_with_normals(inPointCloud, pointsWithNormals):
+        inPointCloud = pointsWithNormals
+
     while True:
         poissonReconArgs = {
             'bin': context.poisson_recon_path,
