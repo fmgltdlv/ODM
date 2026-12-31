@@ -195,7 +195,14 @@ class ODMMvsTexStage(types.ODM_Stage):
         def texture_all():
             # The primary 3D and 2.5D models are independent. Other bands reuse the
             # primary band's labeling files, so they have to wait for them.
-            concurrency.run_side_by_side([partial(texture, r) for r in nonloc.runs if r['primary']])
+            primary_runs = [partial(texture, r) for r in nonloc.runs if r['primary']]
+            if args.memory_saver:
+                # One at a time, and not while the glTF of the previous model is still being written
+                for run in primary_runs:
+                    run()
+                    concurrency.wait_for_background_task(outputs, 'textured_model_glb')
+            else:
+                concurrency.run_side_by_side(primary_runs)
             for r in nonloc.runs:
                 if not r['primary']:
                     texture(r)

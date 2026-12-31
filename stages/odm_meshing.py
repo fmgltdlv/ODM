@@ -78,4 +78,9 @@ class ODMeshingStage(types.ODM_Stage):
         elif not args.use_3dmesh:
             tasks.append(mesh_25d)
 
-        concurrency.run_side_by_side(tasks)
+        if args.memory_saver:
+            # Not side by side: each mesh needs most of the memory
+            for task in tasks:
+                task()
+        else:
+            concurrency.run_side_by_side(tasks)
