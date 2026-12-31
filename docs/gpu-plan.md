@@ -1,8 +1,31 @@
 # Plan: run more of the pipeline on an NVIDIA GPU
 
-Status: **planned, nothing here is built or tested yet.**
+Status: **built on Windows and tested part by part on 2026-12-31. Whole runs and a Docker
+build are still to do.** The rest of this file is the plan as it was written before that.
 
-Branch `gpu`, from `12bf1dff` (the source of the `odm-test:new8` image).
+## Result
+
+GTX 1050 Ti 4 GB, 4 threads, native Windows. Kept:
+
+| Step | Photos | CPU | GPU |
+|---|---|---|---|
+| Depth maps (already in ODM) | 204 | 891 s | 262 s |
+| SIFT feature extraction (already in ODM) | 729 | 839-843 s | 526-532 s |
+| Feature matching, GPU and CPU together | 729 | 691 s | 455 s |
+| Undistortion | 729 | 226 s | 186-189 s |
+| Point visibility check | 204 | 156-173 s | 25 s |
+| Point cloud filtering | 204 | 20 s | 5 s |
+
+Undistortion, visibility check and point filter give the same output as the CPU. Matching finds
+other matches, but camera positions move no more than between two CPU runs (median 0.01 cm
+horizontal, 0.06 cm height).
+
+Tried and left out, because the gain was small or negative: orthophoto drawing, height grid,
+camera solve, photo choice, face scoring and page edges in texturing, texture seams, mesh
+simplification, track grouping. The work on the height grid and face scoring led to faster CPU
+code, which is included.
+
+`--no-gpu` or `ODM_NO_GPU` turns all GPU steps off.
 
 ## Goal
 
