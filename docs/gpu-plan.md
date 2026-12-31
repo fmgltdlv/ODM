@@ -108,7 +108,9 @@ The speed and accuracy limits above are proposals.
 
 ## What testing needs
 
-- Windows: the OptiPlex 3050.
-- Docker/Linux: a GPU cannot be used by the OptiPlex's current Docker (Hyper-V).
-  It needs either WSL2 there or a Linux machine with an NVIDIA card. Building
-  the image needs neither.
+On the OptiPlex 3050, both builds:
+
+1. Windows build first. It does not need any change to Docker.
+2. Switch Docker Desktop there from Hyper-V to WSL2, then test the Docker image
+   with the GPU. Before switching: record the current settings and back up the
+   existing containers, images and volumes. Delete none of them.
