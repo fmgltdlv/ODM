@@ -997,6 +997,14 @@ def render_base_tile(tile_job_info, tile_detail, ds, tilefilename=''):
     return dstile
 
 
+def tile_creation_options(tile_driver):
+    """
+    Compressing PNG files takes most of the time. Level 3 needs less than half the
+    time of the default (6), for files of about the same size and the same pixels.
+    """
+    return ['ZLEVEL=3'] if tile_driver == 'PNG' else []
+
+
 def create_base_tile(tile_job_info, tile_detail, queue=None):
     gdal.AllRegister()
 
@@ -1019,7 +1027,7 @@ def create_base_tile(tile_job_info, tile_detail, queue=None):
 
     if options.resampling != 'antialias':
         # Write a copy of tile to png/jpg
-        out_drv.CreateCopy(tilefilename, dstile, strict=0)
+        out_drv.CreateCopy(tilefilename, dstile, strict=0, options=tile_creation_options(tile_job_info.tile_driver))
 
     del dstile
 
@@ -1288,7 +1296,7 @@ def create_overview_tiles(tile_job_info, output_folder, options):
                 # Write a copy of tile to png/jpg
                 if options.resampling != 'antialias':
                     # Write a copy of tile to png/jpg
-                    out_driver.CreateCopy(tilefilename, dstile, strict=0)
+                    out_driver.CreateCopy(tilefilename, dstile, strict=0, options=tile_creation_options(tile_job_info.tile_driver))
 
                 if options.verbose:
                     print("\tbuild from zoom", tz + 1,

@@ -7,6 +7,7 @@ from opendm import context
 from opendm import point_cloud
 from opendm import types
 from opendm import gsd
+from opendm.gpu import has_gpu
 from opendm.boundary import boundary_offset, compute_boundary_from_shots
 
 class ODMFilterPoints(types.ODM_Stage):
@@ -53,7 +54,8 @@ class ODMFilterPoints(types.ODM_Stage):
                                 standard_deviation=args.pc_filter, 
                                 sample_radius=args.pc_sample,
                                 boundary=boundary_offset(outputs.get('boundary'), reconstruction.get_proj_offset()),
-                                max_concurrency=args.max_concurrency)
+                                max_concurrency=args.max_concurrency,
+                                use_gpu=has_gpu(args))
             
             # Quick check
             info = point_cloud.ply_info(tree.filtered_point_cloud)

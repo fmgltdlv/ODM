@@ -1,17 +1,58 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c9738dd..436df4e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -10,7 +10,7 @@ file(GLOB SOURCES "*.cpp")
+ add_executable(FPCFilter ${SOURCES})
+ 
+ if(OpenMP_CXX_FOUND)
+-    target_link_libraries(FPCFilter PUBLIC OpenMP::OpenMP_CXX)
++    target_link_libraries(FPCFilter PUBLIC OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+ endif()
+ 
+ configure_file(FPCFilter.h.in FPCFilter.h)
 diff --git a/fastoutlierfilter.hpp b/fastoutlierfilter.hpp
-index 36e1fb2..f144968 100644
+index 36e1fb2..82fa84a 100644
 --- a/fastoutlierfilter.hpp
 +++ b/fastoutlierfilter.hpp
-@@ -6,6 +6,8 @@
+@@ -6,12 +6,36 @@
  #include <vector>
  #include <random>
  
 +#include <omp.h>
++#include <cstdlib>
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
 +
  #include "ply.hpp"
  #include "vendor/nanoflann.hpp"
  
-@@ -53,7 +55,7 @@ namespace FPCFilter {
+ namespace FPCFilter {
+ 
+ 
++    // Neighbour search on the GPU, only used if ODM_GPU_POINT_FILTER is set
++    typedef int (*GpuKnnMean)(const float *, int64_t, const int64_t *, int64_t, int, double *);
++    inline GpuKnnMean gpuKnnMean() {
++        if (!std::getenv("ODM_GPU_POINT_FILTER")) return nullptr;
++#ifdef _WIN32
++        HMODULE lib = LoadLibraryA("odm_gpu_knn.dll");
++        return lib ? reinterpret_cast<GpuKnnMean>(GetProcAddress(lib, "odm_gpu_knn_mean")) : nullptr;
++#else
++        void *lib = dlopen("libodm_gpu_knn.so", RTLD_NOW);
++        return lib ? reinterpret_cast<GpuKnnMean>(dlsym(lib, "odm_gpu_knn_mean")) : nullptr;
++#endif
++    }
++
+     struct PointCloud {
+         std::vector<PlyPoint> &pts;
+ 
+@@ -53,7 +77,7 @@ namespace FPCFilter {
      class FastOutlierFilter {
  
          typedef nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<
@@ -20,17 +61,62 @@ index 36e1fb2..f144968 100644
  
          double multiplier;
          int meanK;
-@@ -88,8 +90,8 @@ namespace FPCFilter {
+@@ -88,8 +112,20 @@ namespace FPCFilter {
  
              auto start = std::chrono::steady_clock::now();
  
 -            tree = std::make_unique<KDTree>(3, pointCloud, nanoflann::KDTreeSingleIndexAdaptorParams(100));
 -            tree->buildIndex();
 +            // The constructor already builds the index
-+            tree = std::make_unique<KDTree>(3, pointCloud, nanoflann::KDTreeSingleIndexAdaptorParams(100, omp_get_max_threads()));
++            GpuKnnMean gpu = gpuKnnMean();
++            std::vector<float> xyz;
++            if (gpu) {
++                xyz.resize(file.points.size() * 3);
++                #pragma omp parallel for
++                for (long long i = 0; i < (long long)file.points.size(); ++i) {
++                    xyz[3 * i] = file.points[i].x; xyz[3 * i + 1] = file.points[i].y; xyz[3 * i + 2] = file.points[i].z;
++                }
++            }
++            auto buildTree = [&]() {
++                if (!tree) tree = std::make_unique<KDTree>(3, pointCloud, nanoflann::KDTreeSingleIndexAdaptorParams(100, omp_get_max_threads()));
++            };
++            if (!gpu) buildTree();
  
              if (this->isVerbose) {
                  const std::chrono::duration<double> diff = std::chrono::steady_clock::now() - start;
+@@ -117,6 +153,18 @@ namespace FPCFilter {
+                 0, np - 1
+             );
+ 
++            if (gpu) {
++                std::vector<int64_t> samples(SAMPLES);
++                for (auto &s : samples) s = (int64_t)randomDis(gen);
++                if (gpu(xyz.data(), (int64_t)np, samples.data(), (int64_t)SAMPLES, (int)count, distances.data()) < 0) {
++                    gpu = nullptr;
++                    buildTree();
++                } else {
++                    for (double m : distances) dist_map[(uint64_t)std::ceil(m * (count - 1) / count * 100)] += 1;
++                    std::fill(distances.begin(), distances.end(), 0.0);
++                }
++            }
++            if (!gpu)
+             #pragma omp parallel private (indices, sqr_dists)
+             {
+                 indices.resize(count);
+@@ -183,6 +231,13 @@ namespace FPCFilter {
+ 
+             start = std::chrono::steady_clock::now();
+ 
++            if (gpu && gpu(xyz.data(), (int64_t)np, nullptr, 0, (int)count, distances.data()) < 0) {
++                gpu = nullptr;
++                buildTree();
++                std::fill(distances.begin(), distances.end(), 0.0);
++            }
++            std::cout << " -> Neighbour search on the " << (gpu ? "GPU" : "CPU") << std::endl;
++            if (!gpu)
+             #pragma omp parallel private (indices, sqr_dists)
+             {
+                 indices.resize(count);
 diff --git a/ply.hpp b/ply.hpp
 index be82004..afb9da8 100644
 --- a/ply.hpp

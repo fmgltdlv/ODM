@@ -54,15 +54,21 @@ def _cpu_has_avx():
         pass
     return False
 
-def _densify_path():
-    # The AVX version is only built for x86-64 CPU builds
+def _densify_cpu_path():
+    # The AVX version is only built for x86-64, and never uses the GPU
     path = os.path.join(superbuild_bin_path, "DensifyPointCloud")
     avx_path = path + "_avx"
     if os.path.isfile(avx_path + (".exe" if sys.platform == "win32" else "")) and _cpu_has_avx():
         return avx_path
     return path
 
-omvs_densify_path = _densify_path()
+def _is_gpu_build():
+    lib = "odm_gpu_visibility.dll" if sys.platform == "win32" else "libodm_gpu_visibility.so"
+    return any(os.path.isfile(os.path.join(superbuild_path, 'install', d, lib)) for d in ("bin", "lib"))
+
+omvs_densify_cpu_path = _densify_cpu_path()
+# Used when the GPU is on
+omvs_densify_path = os.path.join(superbuild_bin_path, "DensifyPointCloud") if _is_gpu_build() else omvs_densify_cpu_path
 omvs_reconstructmesh_path = os.path.join(superbuild_bin_path, "ReconstructMesh")
 
 fpcfilter_path = os.path.join(superbuild_bin_path, "FPCFilter")

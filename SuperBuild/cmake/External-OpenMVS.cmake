@@ -42,10 +42,12 @@ endif()
 if(WIN32)
   # On Windows systems without NVIDIA GPUs, OpenMVS will not launch
   # unless a CUDA DLL is available; we download a dummy DLL
-  # generated with https://github.com/ykhwong/dummy-dll-generator that is
-  # loaded UNLESS the real CUDA DLL is available, since it will
-  # be loaded before our dummy DLL.
-  file(DOWNLOAD "https://github.com/OpenDroneMap/windows-deps/releases/download/2.5.0/nvcuda_dummy.dll" "${SB_INSTALL_DIR}/bin/nvcuda.dll")
+  # generated with https://github.com/ykhwong/dummy-dll-generator.
+  # Windows looks in the program's own folder before System32, so the dummy
+  # must not be next to the programs, or it is loaded in place of the real one
+  # and they crash. opendm adds its folder to the end of PATH.
+  file(REMOVE "${SB_INSTALL_DIR}/bin/nvcuda.dll")
+  file(DOWNLOAD "https://github.com/OpenDroneMap/windows-deps/releases/download/2.5.0/nvcuda_dummy.dll" "${SB_INSTALL_DIR}/bin/nvcuda_dummy/nvcuda.dll")
 endif()
 
 ExternalProject_Add(${_proj_name}
@@ -86,8 +88,8 @@ ExternalProject_Add(${_proj_name}
 
 # DensifyPointCloud spends most of the time of a CPU run. Build it a second time with
 # AVX, as DensifyPointCloud_avx; opendm/context.py uses it if the processor supports AVX,
-# and the regular one otherwise. CUDA builds estimate depthmaps on the GPU instead.
-if(NOT APPLE AND NOT SB_ENABLE_CUDA AND "${CMAKE_SYSTEM_PROCESSOR}" MATCHES "^(x86_64|AMD64|amd64)$")
+# and the regular one otherwise. CUDA builds use it when the GPU is turned off.
+if(NOT APPLE AND "${CMAKE_SYSTEM_PROCESSOR}" MATCHES "^(x86_64|AMD64|amd64)$")
   ExternalProject_Add(${_proj_name}_avx
     DEPENDS           ${_proj_name}
     PREFIX            ${_SB_BINARY_DIR}_avx

@@ -1,5 +1,5 @@
 diff --git a/bin/opensfm_main.py b/bin/opensfm_main.py
-index b91abcf..800dd7c 100644
+index b91abcf9..800dd7c4 100755
 --- a/bin/opensfm_main.py
 +++ b/bin/opensfm_main.py
 @@ -24,7 +24,7 @@ def create_default_dataset_context(
@@ -12,7 +12,7 @@ index b91abcf..800dd7c 100644
          dataset_choices=["opensfm"],
      )
 diff --git a/opensfm/actions/compute_statistics.py b/opensfm/actions/compute_statistics.py
-index 16e6cce..8f21495 100644
+index 16e6cce6..8f214955 100644
 --- a/opensfm/actions/compute_statistics.py
 +++ b/opensfm/actions/compute_statistics.py
 @@ -9,15 +9,20 @@ from opensfm.dataset import DataSet
@@ -39,7 +39,7 @@ index 16e6cce..8f21495 100644
  
      output_path = os.path.join(data.data_path, "stats")
 diff --git a/opensfm/actions/export_visualsfm.py b/opensfm/actions/export_visualsfm.py
-index 1197671..0155a3d 100644
+index 11976711..0155a3d8 100644
 --- a/opensfm/actions/export_visualsfm.py
 +++ b/opensfm/actions/export_visualsfm.py
 @@ -121,8 +121,11 @@ def export(
@@ -56,7 +56,7 @@ index 1197671..0155a3d 100644
  
  def image_path(image: str, udata: UndistortedDataSet) -> str:
 diff --git a/opensfm/align.py b/opensfm/align.py
-index 43cd355..3b4615c 100644
+index 43cd3550..3b4615c0 100644
 --- a/opensfm/align.py
 +++ b/opensfm/align.py
 @@ -62,8 +62,7 @@ def apply_similarity(
@@ -70,7 +70,7 @@ index 43cd355..3b4615c 100644
      # Align rig instances
      for rig_instance in reconstruction.rig_instances.values():
 diff --git a/opensfm/commands/__init__.py b/opensfm/commands/__init__.py
-index dc20100..a172cb0 100644
+index dc201005..a172cb02 100644
 --- a/opensfm/commands/__init__.py
 +++ b/opensfm/commands/__init__.py
 @@ -1,80 +1,64 @@
@@ -210,7 +210,7 @@ index dc20100..a172cb0 100644
 +        return import_module("." + name, __name__)
 +    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/opensfm/commands/compute_statistics.py b/opensfm/commands/compute_statistics.py
-index 0117a93..d81c98a 100644
+index 0117a93a..d81c98a7 100644
 --- a/opensfm/commands/compute_statistics.py
 +++ b/opensfm/commands/compute_statistics.py
 @@ -12,7 +12,8 @@ class Command(command.CommandBase):
@@ -232,8 +232,30 @@ index 0117a93..d81c98a 100644
 +            default=None,
 +            help="Name of the reconstruction file to use. Default: reconstruction.json",
 +        )
+diff --git a/opensfm/config.py b/opensfm/config.py
+index d7a984cc..f956ec71 100644
+--- a/opensfm/config.py
++++ b/opensfm/config.py
+@@ -130,6 +130,17 @@ class OpenSfMConfig:
+     # Smaller -> Faster (but might lose good matches)
+     flann_checks: int = 20
+ 
++    ##################################
++    # Params for GPU matching
++    ##################################
++    # Replace FLANN and brute force matching with exact matching on an NVIDIA GPU
++    matching_use_gpu: bool = False
++    # Match on the CPU too while the GPU is busy. Faster, but the matches then
++    # differ slightly from run to run, as FLANN's are approximate
++    matching_share_with_cpu: bool = True
++    # Undistort 8 bit images on an NVIDIA GPU
++    undistort_use_gpu: bool = False
++
+     ##################################
+     # Params for BoW matching
+     ##################################
 diff --git a/opensfm/context.py b/opensfm/context.py
-index e39c028..691e643 100644
+index e39c0282..691e6439 100644
 --- a/opensfm/context.py
 +++ b/opensfm/context.py
 @@ -53,11 +53,12 @@ def parallel_map(
@@ -251,7 +273,7 @@ index e39c028..691e643 100644
      num_proc = min(num_proc, len(args))
      if num_proc <= 1:
 diff --git a/opensfm/dataset.py b/opensfm/dataset.py
-index ae88572..cd30ea4 100644
+index ae88572d..cd30ea4d 100644
 --- a/opensfm/dataset.py
 +++ b/opensfm/dataset.py
 @@ -382,7 +382,8 @@ class DataSet(DataSetBase):
@@ -289,7 +311,7 @@ index ae88572..cd30ea4 100644
  
  def invent_reference_from_gps_and_gcp(
 diff --git a/opensfm/features.py b/opensfm/features.py
-index aaa551c..53e495f 100644
+index aaa551c5..53e495fb 100644
 --- a/opensfm/features.py
 +++ b/opensfm/features.py
 @@ -359,6 +359,73 @@ def _in_mask(point: NDArray, width: int, height: int, mask: NDArray) -> bool:
@@ -389,7 +411,7 @@ index aaa551c..53e495f 100644
      if desc is not None:
          if config["feature_root"]:
 diff --git a/opensfm/features_processing.py b/opensfm/features_processing.py
-index 2147d0c..8c14ad0 100644
+index 2147d0c4..8c14ad06 100644
 --- a/opensfm/features_processing.py
 +++ b/opensfm/features_processing.py
 @@ -48,11 +48,12 @@ ConsumerArgs = ProcessQueue
@@ -467,8 +489,215 @@ index 2147d0c..8c14ad0 100644
  
  
  def is_high_res_panorama(
+diff --git a/opensfm/gpu_matching.py b/opensfm/gpu_matching.py
+new file mode 100644
+index 00000000..be34c374
+--- /dev/null
++++ b/opensfm/gpu_matching.py
+@@ -0,0 +1,100 @@
++# pyre-unsafe
++"""Descriptor matching on an NVIDIA GPU, through ODM's odm_gpu_match library."""
++import ctypes
++import logging
++import os
++import sys
++import threading
++from typing import Any, Dict, Optional
++
++import numpy as np
++from numpy.typing import NDArray
++
++logger: logging.Logger = logging.getLogger(__name__)
++
++_lock = threading.Lock()
++_library: Optional[ctypes.CDLL] = None
++_unavailable = False
++# One pair on the GPU and one waiting keep it busy. The threads that find it
++# occupied match their pair on the CPU meanwhile.
++_slots = threading.BoundedSemaphore(2)
++
++
++def _library_path(name: str) -> str:
++    here = os.path.dirname(os.path.abspath(__file__))
++    if sys.platform == "win32":
++        return os.path.normpath(os.path.join(here, "..", "..", f"{name}.dll"))
++    return os.path.normpath(
++        os.path.join(here, "..", "..", "..", "lib", f"lib{name}.so")
++    )
++
++
++def _give_up(reason: str) -> None:
++    """Stop using the GPU for the rest of this process, and say why once."""
++    global _unavailable
++    with _lock:
++        if not _unavailable:
++            _unavailable = True
++            logger.warning(f"GPU matching is not available, using the CPU: {reason}")
++
++
++def _load() -> Optional[ctypes.CDLL]:
++    global _library
++    with _lock:
++        if _library is not None or _unavailable:
++            return _library
++        try:
++            lib = ctypes.CDLL(_library_path("odm_gpu_match"))
++            floats = ctypes.POINTER(ctypes.c_float)
++            lib.odm_gpu_match.restype = ctypes.c_int
++            lib.odm_gpu_match.argtypes = [
++                floats, ctypes.c_int, floats, ctypes.c_int,
++                ctypes.c_float, ctypes.c_int, ctypes.c_int,
++                ctypes.POINTER(ctypes.c_int),
++            ]
++            lib.odm_gpu_match_error.restype = ctypes.c_char_p
++            _library = lib
++            logger.info("Matching descriptors on the GPU")
++            return lib
++        except (OSError, AttributeError) as e:
++            error = str(e)
++    _give_up(error)
++    return None
++
++
++def match(
++    d1: NDArray, d2: NDArray, config: Dict[str, Any], query_first: bool
++) -> Optional[NDArray]:
++    """Matches as rows of (index in d1, index in d2).
++
++    Returns None when the GPU cannot be used or is busy, so that the caller falls back to
++    the CPU matcher.
++    """
++    if _unavailable or d1.dtype == np.uint8 or d1.ndim != 2 or d1.shape[1] != 128:
++        return None
++    lib = _load()
++    if lib is None:
++        return None
++
++    a = np.ascontiguousarray(d1, dtype=np.float32)
++    b = np.ascontiguousarray(d2, dtype=np.float32)
++    pairs = np.empty((max(len(a), len(b)), 2), dtype=np.int32)
++    floats = ctypes.POINTER(ctypes.c_float)
++    # Brute force is too slow on the CPU to be worth sharing
++    share = config["matching_share_with_cpu"] and config["matcher_type"] == "FLANN"
++    if not _slots.acquire(blocking=not share):
++        return None
++    try:
++        count = lib.odm_gpu_match(
++            a.ctypes.data_as(floats), len(a),
++            b.ctypes.data_as(floats), len(b),
++            config["lowes_ratio"],
++            int(config["symmetric_matching"]), int(query_first),
++            pairs.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
++        )
++    finally:
++        _slots.release()
++    if count < 0:
++        _give_up(lib.odm_gpu_match_error().decode(errors="replace"))
++        return None
++    return pairs[:count].astype(int)
+diff --git a/opensfm/gpu_remap.py b/opensfm/gpu_remap.py
+new file mode 100644
+index 00000000..b71e6534
+--- /dev/null
++++ b/opensfm/gpu_remap.py
+@@ -0,0 +1,95 @@
++# pyre-unsafe
++"""Undistortion on an NVIDIA GPU, through ODM's odm_gpu_remap library."""
++import ctypes
++import itertools
++import logging
++import threading
++import weakref
++from typing import Any, Dict, Optional, Tuple
++
++import numpy as np
++from numpy.typing import NDArray
++from opensfm.gpu_matching import _library_path
++
++logger: logging.Logger = logging.getLogger(__name__)
++
++_lock = threading.Lock()
++_library: Optional[ctypes.CDLL] = None
++_unavailable = False
++_numbers: Dict[int, Tuple[Any, int]] = {}
++_next_number = itertools.count()
++
++
++def map_number(array: NDArray) -> int:
++    """A number for this array that no other one gets, even after it is released."""
++    with _lock:
++        known = _numbers.get(id(array))
++        if known is None or known[0]() is not array:
++            known = (weakref.ref(array), next(_next_number))
++            _numbers[id(array)] = known
++        return known[1]
++
++
++def _give_up(reason: str) -> None:
++    """Stop using the GPU for the rest of this process, and say why once."""
++    global _unavailable
++    with _lock:
++        if not _unavailable:
++            _unavailable = True
++            logger.warning(f"GPU undistortion is not available, using the CPU: {reason}")
++
++
++def _load() -> Optional[ctypes.CDLL]:
++    global _library
++    with _lock:
++        if _library is not None or _unavailable:
++            return _library
++        try:
++            lib = ctypes.CDLL(_library_path("odm_gpu_remap"))
++            lib.odm_gpu_remap.restype = ctypes.c_int
++            lib.odm_gpu_remap.argtypes = [
++                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
++                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
++                ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
++            ]
++            lib.odm_gpu_remap_error.restype = ctypes.c_char_p
++            _library = lib
++            logger.info("Undistorting images on the GPU")
++            return lib
++        except (OSError, AttributeError) as e:
++            error = str(e)
++    _give_up(error)
++    return None
++
++
++def remap(image: NDArray, map1: NDArray, map2: NDArray) -> Optional[NDArray]:
++    """Same as cv2.remap(image, map1, map2, cv2.INTER_LINEAR), for 8 bit images.
++
++    The GPU keeps a copy of the maps, so they must not change. Returns None when the GPU cannot be used.
++    """
++    channels = 1 if image.ndim == 2 else image.shape[2]
++    if (
++        _unavailable
++        or image.dtype != np.uint8
++        or channels not in (1, 3, 4)
++        or map1.dtype != np.float32
++        or map2.dtype != np.float32
++        or not map1.flags.c_contiguous
++        or not map2.flags.c_contiguous
++    ):
++        return None
++    lib = _load()
++    if lib is None:
++        return None
++
++    source = np.ascontiguousarray(image)
++    height, width = map1.shape
++    result = np.empty((height, width) + image.shape[2:], dtype=np.uint8)
++    if lib.odm_gpu_remap(
++        source.ctypes.data, source.shape[1], source.shape[0], channels,
++        map1.ctypes.data, map2.ctypes.data, map_number(map1),
++        width, height, result.ctypes.data,
++    ) != 0:
++        _give_up(lib.odm_gpu_remap_error().decode(errors="replace"))
++        return None
++    return result
 diff --git a/opensfm/io.py b/opensfm/io.py
-index b9d04fd..836b100 100644
+index b9d04fdf..836b1008 100644
 --- a/opensfm/io.py
 +++ b/opensfm/io.py
 @@ -320,8 +320,12 @@ def reconstruction_from_json(obj: Dict[str, Any]) -> types.Reconstruction:
@@ -523,10 +752,18 @@ index b9d04fd..836b100 100644
          'dtype': image.dtype,
          'interleave': 'pixel',
 diff --git a/opensfm/matching.py b/opensfm/matching.py
-index 7784574..fd62930 100644
+index 7784574a..a1d81d29 100644
 --- a/opensfm/matching.py
 +++ b/opensfm/matching.py
-@@ -168,8 +168,12 @@ def match_images_with_pairs(
+@@ -16,6 +16,7 @@ from numpy.typing import NDArray
+ from opensfm import (
+     context,
+     feature_loader,
++    gpu_matching,
+     log,
+     multiview,
+     pairs_selection,
+@@ -168,8 +169,12 @@ def match_images_with_pairs(
          matches = [match_unwrap_args(a) for a in args]
      else:
          logger.info("Computing pair matching with %d processes" % processes)
@@ -540,8 +777,26 @@ index 7784574..fd62930 100644
      logger.info(
          "Matched {} pairs {} in {} seconds ({} seconds/pair).".format(
              len(pairs),
+@@ -473,7 +478,16 @@ def _match_descriptors_impl(
+         return dummy_ret
+ 
+     symmetric_matching = overriden_config["symmetric_matching"]
+-    if matcher_type == "OPENCL_BF":
++    gpu_matches = None
++    if overriden_config["matching_use_gpu"] and matcher_type in ["FLANN", "BRUTEFORCE"]:
++        # One way, FLANN looks up d2 in d1 and brute force looks up d1 in d2
++        gpu_matches = gpu_matching.match(
++            d1, d2, overriden_config, query_first=matcher_type == "BRUTEFORCE"
++        )
++
++    if gpu_matches is not None:
++        matches = gpu_matches
++    elif matcher_type == "OPENCL_BF":
+         if symmetric_matching:
+             matches = match_brute_force_symmetric(d1, d2, overriden_config)
+         else:
 diff --git a/opensfm/reconstruction.py b/opensfm/reconstruction.py
-index de3d49e..df02b7b 100644
+index de3d49e7..df02b7b3 100644
 --- a/opensfm/reconstruction.py
 +++ b/opensfm/reconstruction.py
 @@ -99,6 +99,9 @@ def bundle_with_gcp_annealing(
@@ -572,7 +827,7 @@ index de3d49e..df02b7b 100644
  
  def grow_reconstruction(
 diff --git a/opensfm/src/lib/map/pymap.pyi b/opensfm/src/lib/map/pymap.pyi
-index 5c8952a..bcc3155 100644
+index 5c8952ab..bcc31557 100644
 --- a/opensfm/src/lib/map/pymap.pyi
 +++ b/opensfm/src/lib/map/pymap.pyi
 @@ -236,6 +236,9 @@ class Map:
@@ -619,7 +874,7 @@ index 5c8952a..bcc3155 100644
      def get_observation_pool(self) -> object: ...
  
 diff --git a/opensfm/src/lib/map/python/pybind.cc b/opensfm/src/lib/map/python/pybind.cc
-index 635045c..0ab8f8a 100644
+index 635045c5..0ab8f8ad 100644
 --- a/opensfm/src/lib/map/python/pybind.cc
 +++ b/opensfm/src/lib/map/python/pybind.cc
 @@ -312,6 +312,35 @@ PYBIND11_MODULE(pymap, m) {
@@ -722,7 +977,7 @@ index 635045c..0ab8f8a 100644
             &map::Map::ClearObservationsAndLandmarks)
        .def("clean_landmarks_below_min_observations",
 diff --git a/opensfm/src/lib/map/src/tracks_manager.cc b/opensfm/src/lib/map/src/tracks_manager.cc
-index 1bc70fe..a87c7a8 100644
+index 1bc70fef..a87c7a86 100644
 --- a/opensfm/src/lib/map/src/tracks_manager.cc
 +++ b/opensfm/src/lib/map/src/tracks_manager.cc
 @@ -639,25 +639,44 @@ TracksManager::GetAllPairsConnectivity(
@@ -778,7 +1033,7 @@ index 1bc70fe..a87c7a8 100644
  }
  
 diff --git a/opensfm/tracking.py b/opensfm/tracking.py
-index 08fbc08..1012da8 100644
+index 08fbc082..1012da86 100644
 --- a/opensfm/tracking.py
 +++ b/opensfm/tracking.py
 @@ -9,7 +9,8 @@ from numpy.typing import NDArray
@@ -947,3 +1202,143 @@ index 08fbc08..1012da8 100644
  def _good_track(track: List[Tuple[str, int]], min_length: int) -> bool:
      if len(track) < min_length:
          return False
+diff --git a/opensfm/undistort.py b/opensfm/undistort.py
+index 12e75906..cfe8e747 100644
+--- a/opensfm/undistort.py
++++ b/opensfm/undistort.py
+@@ -2,6 +2,7 @@
+ import itertools
+ import logging
+ import os
++import threading
+ from typing import Callable, Dict, Iterator, List, Optional, Tuple
+ 
+ import cv2
+@@ -10,6 +11,7 @@ from numpy.typing import NDArray
+ from opensfm import (
+     features,
+     features_processing,
++    gpu_remap,
+     log,
+     pygeometry,
+     pymap,
+@@ -164,7 +166,10 @@ def undistort_reconstruction_with_images(
+                 map1, map2 = pygeometry.compute_camera_mapping(
+                     shot.camera, undistorted_shot.camera, width, height
+                 )
+-                camera_mappings_dict[cam_id] = (map1, map2)
++                # Column-major maps would be copied by OpenCV for every image
++                camera_mappings_dict[cam_id] = (
++                    np.ascontiguousarray(map1), np.ascontiguousarray(map2)
++                )
+                 
+         if camera_mappings_dict:
+             dump_camera_mapping_cache(camera_mappings_dict, os.path.join(data.data_path, "camera_mappings.npz"))
+@@ -201,6 +206,46 @@ def undistort_reconstruction_with_images(
+     return undistorted_shots
+ 
+ 
++# Validity masks which were already written, by mapping and size of the image
++_validity_mask_files: Dict[Tuple[int, int, int], bytes] = {}
++_validity_mask_lock = threading.Lock()
++
++
++def save_validity_masks(
++    shot: pymap.Shot,
++    undistorted_shots: List[pymap.Shot],
++    udata: UndistortedDataSet,
++    remap: CameraMappingsType,
++    height: int,
++    width: int,
++    max_size: int,
++    shared_maps: bool,
++) -> None:
++    """Save the validity masks of a shot. All shots of a camera have the same one."""
++    key = (-1, height, width)
++    if shared_maps:
++        key = (gpu_remap.map_number(remap[undistorted_shots[0].id][0]), height, width)
++        with _validity_mask_lock:
++            contents = _validity_mask_files.get(key)
++        if contents is not None:
++            path = udata._undistorted_validity_mask_file(undistorted_shots[0].id)
++            with open(path, "wb") as f:
++                f.write(contents)
++            return
++
++    # Validity masks from the same remap coordinates (no recomputation).
++    validity = _validity_from_remap(remap, height, width, undistorted_shots, max_size)
++    for k, v in validity.items():
++        udata.save_undistorted_validity_mask(k, v)
++
++    if shared_maps:
++        path = udata._undistorted_validity_mask_file(undistorted_shots[0].id)
++        with open(path, "rb") as f:
++            contents = f.read()
++        with _validity_mask_lock:
++            _validity_mask_files[key] = contents
++
++
+ def undistort_image_and_masks(
+     arguments: Tuple[pymap.Shot, List[pymap.Shot], DataSetBase, UndistortedDataSet, Optional[ImageFilterType], CameraMappingsType],
+ ) -> None:
+@@ -217,7 +262,8 @@ def undistort_image_and_masks(
+ 
+         height, width = image.shape[:2]
+         remap = None
+-        if shot.camera.id in camera_mappings_dict:
++        shared_maps = shot.camera.id in camera_mappings_dict
++        if shared_maps:
+             remap = {undistorted_shots[0].id: camera_mappings_dict[shot.camera.id]}
+         else:
+             remap = _compute_camera_remap(shot, undistorted_shots, height, width)
+@@ -225,16 +271,14 @@ def undistort_image_and_masks(
+         undistorted = undistort_image(
+             shot, undistorted_shots, image, cv2.INTER_AREA, max_size,
+             remap=remap,
++            use_gpu=shared_maps and data.config["undistort_use_gpu"],
+         )
+         for k, v in undistorted.items():
+             udata.save_undistorted_image(k, v)
+ 
+-        # Validity masks from the same remap coordinates (no recomputation).
+-        validity = _validity_from_remap(
+-            remap, height, width, undistorted_shots, max_size
++        save_validity_masks(
++            shot, undistorted_shots, udata, remap, height, width, max_size, shared_maps
+         )
+-        for k, v in validity.items():
+-            udata.save_undistorted_validity_mask(k, v)
+ 
+     # Undistort mask
+     mask = data.load_mask(shot.id)
+@@ -262,6 +306,7 @@ def undistort_image(
+     interpolation: int,
+     max_size: int,
+     remap: Optional[CameraMappingsType] = None,
++    use_gpu: bool = False,
+ ) -> Dict[str, NDArray]:
+     """Undistort an image into a set of undistorted ones.
+ 
+@@ -275,6 +320,8 @@ def undistort_image(
+         max_size: maximum size of the undistorted image.
+         remap: optional pre-computed {shot_id: (map1, map2)} from
+             _compute_camera_remap to avoid recomputing the mapping.
++        use_gpu: undistort on the GPU if possible. The maps in remap must then
++            not change, as the GPU keeps a copy.
+     """
+     if original is None:
+         return {}
+@@ -290,7 +337,12 @@ def undistort_image(
+             map1, map2 = pygeometry.compute_camera_mapping(
+                 shot.camera, new_camera, width, height
+             )
+-        undistorted = cv2.remap(original, map1, map2, interpolation)
++        undistorted = None
++        # cv2.remap treats INTER_AREA as INTER_LINEAR
++        if use_gpu and interpolation in (cv2.INTER_AREA, cv2.INTER_LINEAR):
++            undistorted = gpu_remap.remap(original, map1, map2)
++        if undistorted is None:
++            undistorted = cv2.remap(original, map1, map2, interpolation)
+         return {undistorted_shot.id: scale_image(undistorted, max_size)}
+     elif pygeometry.Camera.is_panorama(projection_type):
+         subshot_width = undistorted_shots[0].camera.width

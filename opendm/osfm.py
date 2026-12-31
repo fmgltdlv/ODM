@@ -285,6 +285,13 @@ class OSFMContext:
             
             config.append("matcher_type: %s" % osfm_matchers[matcher_type])
 
+            if matcher_type in ["flann", "bruteforce"] and has_gpu(args) and not os.environ.get('ODM_NO_GPU_MATCHING'):
+                log.ODM_INFO("Using GPU for feature matching")
+                config.append("matching_use_gpu: yes")
+
+            if has_gpu(args) and not os.environ.get('ODM_NO_GPU_UNDISTORT'):
+                config.append("undistort_use_gpu: yes")
+
             # GPU acceleration?
             if feature_type == "SIFT":
                 log.ODM_INFO("Checking for GPU as using SIFT for extracting features")

@@ -85,6 +85,9 @@ def run(cmd, env_paths=[context.superbuild_bin_path], env_vars={}, packages_path
 
     if len(env_paths) > 0:
         env["PATH"] = env["PATH"] + sep + sep.join(env_paths)
+        if sys.platform == 'win32':
+            # Lets programs built with CUDA start on computers without its driver
+            env["PATH"] += sep + os.path.join(context.superbuild_bin_path, 'nvcuda_dummy')
     
     if len(packages_paths) > 0:
         env["PYTHONPATH"] = env.get("PYTHONPATH", "") + sep + sep.join(packages_paths) 

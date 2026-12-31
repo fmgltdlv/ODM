@@ -1,3 +1,127 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 78b9534..a209977 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -16,8 +16,13 @@ if (NOT WIN32 AND NOT APPLE)
+     set(STDPPFS_LIBRARY stdc++fs)
+ endif()
+ 
++if (WIN32)
++    add_definitions(-DNOMINMAX)
++endif()
++
+ find_package(OpenMP REQUIRED)
+ find_package(PDAL REQUIRED)
++find_package(GDAL REQUIRED)
+ 
+ include_directories(${PDAL_INCLUDE_DIRS})
+ 
+@@ -25,5 +30,5 @@ set(SOURCES point_io.cpp render.cpp)
+ set(HEADERS point_io.hpp utils.hpp render.hpp)
+ 
+ add_executable(renderdem main.cpp ${SOURCES} ${HEADERS})
+-target_link_libraries(renderdem ${STDPPFS_LIBRARY} OpenMP::OpenMP_CXX ${PDAL_LIBRARIES})
++target_link_libraries(renderdem ${STDPPFS_LIBRARY} OpenMP::OpenMP_CXX ${PDAL_LIBRARIES} GDAL::GDAL)
+ install(TARGETS renderdem RUNTIME DESTINATION bin)
+\ No newline at end of file
+diff --git a/max_grid.hpp b/max_grid.hpp
+new file mode 100644
+index 0000000..043d74c
+--- /dev/null
++++ b/max_grid.hpp
+@@ -0,0 +1,92 @@
++#pragma once
++
++// Grid with the height of the highest point within a radius of each cell.
++// Writes the same pixels as PDAL's writers.gdal with output_type=max, without
++// the overhead of its point views and extra grids.
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <iomanip>
++#include <iostream>
++#include <limits>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include <gdal_priv.h>
++#include <ogr_spatialref.h>
++
++#include "point_io.hpp"
++
++inline void maxGridCpu(const std::vector<double> &x, const std::vector<double> &y, const std::vector<float> &z,
++                       double ox, double oy, int w, int h, double edge, double radius, float noData, std::vector<float> &out){
++    const float EMPTY = -std::numeric_limits<float>::infinity();
++    std::fill(out.begin(), out.end(), EMPTY);
++    const int reach = static_cast<int>(radius / edge) + 1;
++
++    for (size_t p = 0; p < x.size(); p++){
++        const int ci = static_cast<int>(std::floor((x[p] - ox) / edge));
++        const int cj = static_cast<int>(std::floor((y[p] - oy) / edge));
++        const int i0 = std::max(ci - reach, 0), i1 = std::min(ci + reach, w - 1);
++        const int j0 = std::max(cj - reach, 0), j1 = std::min(cj + reach, h - 1);
++        for (int j = j0; j <= j1; j++){
++            const double dy = oy + (j + .5) * edge - y[p];
++            float *row = out.data() + static_cast<size_t>(h - 1 - j) * w;
++            for (int i = i0; i <= i1; i++){
++                // Most cells already have a higher point
++                if (row[i] >= z[p]) continue;
++                const double dx = ox + (i + .5) * edge - x[p];
++                if (std::sqrt(dx * dx + dy * dy) < radius) row[i] = z[p];
++            }
++        }
++    }
++
++    for (float &v : out) if (v == EMPTY) v = noData;
++}
++
++// Returns false, without writing a file, if there are no points
++inline bool renderMax(const PointSet *pset, Extent bounds, const Extent &buffered, double radius,
++                      double edge, const std::string &filename){
++    const float noData = -9999.0f;
++
++    // The bounds used to be passed to PDAL as text, with 12 decimals
++    for (double *v : {&bounds.minx, &bounds.maxx, &bounds.miny, &bounds.maxy}){
++        std::ostringstream text;
++        text << std::fixed << std::setprecision(12) << *v;
++        *v = std::stod(text.str());
++    }
++
++    std::vector<double> x, y;
++    std::vector<float> z;
++    for (size_t i = 0; i < pset->x.size(); i++){
++        if (pset->x[i] >= buffered.minx && pset->x[i] <= buffered.maxx &&
++            pset->y[i] >= buffered.miny && pset->y[i] <= buffered.maxy){
++            x.push_back(pset->x[i]);
++            y.push_back(pset->y[i]);
++            z.push_back(static_cast<float>(pset->z[i]));
++        }
++    }
++    if (x.empty()) return false;
++
++    const int w = static_cast<int>(std::floor((bounds.maxx - bounds.minx) / edge) + 1);
++    const int h = static_cast<int>(std::floor((bounds.maxy - bounds.miny) / edge) + 1);
++    std::vector<float> grid(static_cast<size_t>(w) * h);
++
++    maxGridCpu(x, y, z, bounds.minx, bounds.miny, w, h, edge, radius, noData, grid);
++
++    GDALDriver *driver = GetGDALDriverManager()->GetDriverByName("GTiff");
++    GDALDataset *ds = driver->Create(filename.c_str(), w, h, 1, GDT_Float32, nullptr);
++    if (!ds) throw std::runtime_error("Cannot create " + filename);
++    double transform[6] = {bounds.minx, edge, 0, bounds.miny + edge * h, 0, -edge};
++    ds->SetGeoTransform(transform);
++    if (pset->srs.valid()) ds->SetProjection(pset->srs.getWKT().c_str());
++    GDALRasterBand *band = ds->GetRasterBand(1);
++    band->SetNoDataValue(noData);
++    band->SetDescription("max");
++    const CPLErr e = band->RasterIO(GF_Write, 0, 0, w, h, grid.data(), w, h, GDT_Float32, 0, 0);
++    GDALClose(ds);
++    if (e != CE_None) throw std::runtime_error("Cannot write " + filename);
++    return true;
++}
 diff --git a/point_io.cpp b/point_io.cpp
 index beec2cd..880e3ab 100644
 --- a/point_io.cpp
@@ -43,10 +167,21 @@ index beec2cd..880e3ab 100644
  
          // Read points
 diff --git a/render.cpp b/render.cpp
-index b1b9dce..833dc36 100644
+index b1b9dce..7043df2 100644
 --- a/render.cpp
 +++ b/render.cpp
-@@ -132,13 +132,14 @@ void render(PointSet *pset, const std::string &outDir, const std::string &output
+@@ -9,7 +9,10 @@
+ #include <pdal/PointView.hpp>
+ #include <pdal/io/BufferReader.hpp>
+ 
++#include <gdal_priv.h>
++
+ #include "render.hpp"
++#include "max_grid.hpp"
+ #include "utils.hpp"
+ 
+ namespace fs = std::filesystem;
+@@ -132,16 +135,28 @@ void render(PointSet *pset, const std::string &outDir, const std::string &output
          }
      }
  
@@ -61,7 +196,21 @@ index b1b9dce..833dc36 100644
          });
      
 -    #pragma omp parallel for
++    GDALAllRegister();
++
 +    #pragma omp parallel for schedule(dynamic, 1)
      for (int i = 0; i < static_cast<int>(tiles.size()); i++){
          const Tile &t = tiles[i];
  
++        if (outputType == "max"){
++            const bool empty = !renderMax(pset, t.bounds, t.bufferedBounds, t.radius, resolution, t.filename);
++            #pragma omp critical
++            {
++                std::cout << fs::path(t.filename).filename().string() << (empty ? " [Empty]" : "") << std::endl;
++            }
++            continue;
++        }
++
+         // Build a PointView containing only points within the buffered tile bounds.
+         // The buffer (2x radius) ensures the interpolation has context beyond the tile edge.
+         pdal::PointTable table;

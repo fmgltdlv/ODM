@@ -41,8 +41,49 @@ index 8128284..769920d 100644
      SOURCE_DIR      ${CMAKE_SOURCE_DIR}/elibs/eigen
      CONFIGURE_COMMAND ""
      BUILD_COMMAND   ""
+diff --git a/libs/tex/calculate_data_costs.cpp b/libs/tex/calculate_data_costs.cpp
+index 72a793e..f1c7802 100644
+--- a/libs/tex/calculate_data_costs.cpp
++++ b/libs/tex/calculate_data_costs.cpp
+@@ -183,6 +183,10 @@ calculate_face_projection_infos(mve::TriangleMesh::ConstPtr mesh,
+             math::Vec3f const & view_pos = texture_view->get_pos();
+             math::Vec3f const & viewing_direction = texture_view->get_viewing_direction();
+ 
++            /* Neighbouring faces share corners, so remember what the rays found. */
++            enum : unsigned char { CORNER_UNKNOWN, CORNER_FREE, CORNER_BLOCKED };
++            std::vector<unsigned char> corner_visibility(vertices.size(), CORNER_UNKNOWN);
++
+             for (std::size_t i = 0; i < faces.size(); i += 3) {
+                 std::size_t face_id = i / 3;
+ 
+@@ -225,6 +229,13 @@ calculate_face_projection_infos(mve::TriangleMesh::ConstPtr mesh,
+                     // TODO: random monte carlo samples...
+ 
+                     for (std::size_t k = 0; k < sizeof(samples) / sizeof(samples[0]); ++k) {
++                        unsigned char & known = corner_visibility[faces[i + k]];
++                        if (known == CORNER_FREE) continue;
++                        if (known == CORNER_BLOCKED) {
++                            visible = false;
++                            break;
++                        }
++
+                         BVHTree::Ray ray;
+                         ray.origin = *samples[k];
+                         ray.dir = view_pos - ray.origin;
+@@ -234,9 +245,11 @@ calculate_face_projection_infos(mve::TriangleMesh::ConstPtr mesh,
+ 
+                         BVHTree::Hit hit;
+                         if (bvh_tree.intersect(ray, &hit)) {
++                            known = CORNER_BLOCKED;
+                             visible = false;
+                             break;
+                         }
++                        known = CORNER_FREE;
+                     }
+                     if (!visible && !settings.nadir_mode) continue;
+                 }
 diff --git a/libs/tex/generate_texture_atlases.cpp b/libs/tex/generate_texture_atlases.cpp
-index 07cabfb..cd6731f 100644
+index 07cabfb..854ff1f 100644
 --- a/libs/tex/generate_texture_atlases.cpp
 +++ b/libs/tex/generate_texture_atlases.cpp
 @@ -7,6 +7,8 @@
@@ -54,7 +95,18 @@ index 07cabfb..cd6731f 100644
  #include <set>
  #include <list>
  #include <iostream>
-@@ -119,11 +121,6 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
+@@ -24,6 +26,10 @@
+ #define PREF_TEXTURE_SIZE (4 * 1024)
+ #define MIN_TEXTURE_SIZE (256)
+ 
++#ifdef __GLIBC__
++#include <malloc.h>
++#endif
++
+ TEX_NAMESPACE_BEGIN
+ 
+ /**
+@@ -119,11 +125,6 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
  #else
      std::ostream &tty = std::cout;
  #endif
@@ -66,7 +118,7 @@ index 07cabfb..cd6731f 100644
      while (!texture_patches.empty()) {
          unsigned int texture_size = calculate_texture_size(texture_patches, settings);
  
-@@ -150,25 +147,29 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
+@@ -150,25 +151,37 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
                  ++it;
              }
          }
@@ -74,6 +126,14 @@ index 07cabfb..cd6731f 100644
 -//         #pragma omp task
 -// #endif
 -        texture_atlas->finalize();
++
++        /* Now, not when finalizing: the patches of this atlas are freed before
++         * the next one is made, instead of all patches and atlases existing at once. */
++        texture_atlas->copy_pending();
++#ifdef __GLIBC__
++        /* The freed patches stay with the process otherwise, on top of the next atlas. */
++        malloc_trim(0);
++#endif
      }
  
      std::cout << "\r\tWorking on atlas " << texture_atlases->size()
@@ -108,6 +168,209 @@ index 07cabfb..cd6731f 100644
  }
  
  TEX_NAMESPACE_END
+diff --git a/libs/tex/generate_texture_patches.cpp b/libs/tex/generate_texture_patches.cpp
+index ac1e375..5c66b8c 100644
+--- a/libs/tex/generate_texture_patches.cpp
++++ b/libs/tex/generate_texture_patches.cpp
+@@ -127,6 +127,14 @@ generate_candidate(int label, TextureView const & texture_view,
+         texcoords[i] = texcoords[i] - min;
+     }
+ 
++    if (view_image->get_type() == mve::IMAGE_TYPE_UINT8 && settings.tone_mapping == TONE_MAPPING_NONE) {
++        mve::ByteImage::Ptr packed = mve::image::crop(texture_view.get_image<uint8_t>(), width, height, min_x, min_y, *math::Vec3uc(255, 0, 255));
++        TexturePatchCandidate packed_candidate =
++            {Rect<int>(min_x, min_y, max_x, max_y),
++                TexturePatch::create(label, faces, texcoords, packed)};
++        return packed_candidate;
++    }
++
+     mve::FloatImage::Ptr image;
+     if (view_image->get_type() == mve::IMAGE_TYPE_FLOAT){
+         mve::FloatImage::Ptr float_image = texture_view.get_image<float>();
+diff --git a/libs/tex/generate_texture_views.cpp b/libs/tex/generate_texture_views.cpp
+index 98fb0cb..a2ec9a1 100644
+--- a/libs/tex/generate_texture_views.cpp
++++ b/libs/tex/generate_texture_views.cpp
+@@ -198,46 +198,19 @@ from_nvm_scene(std::string const & nvm_file,
+         mve::CameraInfo& mve_cam = cameras[i];
+         mve::NVMCameraInfo const& nvm_cam = nvm_cams[i];
+ 
+-        mve::ImageBase::Ptr image = nullptr;
++        /* Only the size of the image is needed here. The pixels are decoded
++         * later, when a texture view is loaded. */
++        mve::image::ImageHeaders header;
+         try {
+-            image = mve::image::load_file(nvm_cam.filename);
+-        } catch (...) {}
+-
+-        if (image == nullptr){
+-            try{
+-                image = mve::image::load_tiff_16_file(nvm_cam.filename);
+-            }catch (...) {}
+-        }
+-
+-        if (image == nullptr){
+-            try{
+-                image = mve::image::load_tiff_float_file(nvm_cam.filename);
+-            }catch(const std::exception &e){
+-                std::cerr << "Failed to load " << nvm_cam.filename << ": " << e.what();
+-                exit(1);
+-            }
++            header = mve::image::load_file_headers(nvm_cam.filename);
++        } catch (std::exception const& e) {
++            std::cerr << "Failed to load " << nvm_cam.filename << ": " << e.what();
++            std::exit(EXIT_FAILURE);
+         }
+ 
+-        int const maxdim = std::max(image->width(), image->height());
++        int const maxdim = std::max(header.width, header.height);
+         mve_cam.flen = mve_cam.flen / static_cast<float>(maxdim);
+ 
+-
+-        switch (image->get_type()) {
+-        case mve::IMAGE_TYPE_FLOAT: {
+-            image = mve::image::image_undistort_vsfm<float>
+-                    (std::dynamic_pointer_cast<mve::FloatImage>(image), mve_cam.flen, nvm_cam.radial_distortion);
+-            break;
+-        }
+-        case mve::IMAGE_TYPE_UINT16: {
+-            image = mve::image::image_undistort_vsfm<uint16_t>
+-                    (std::dynamic_pointer_cast<mve::RawImage>(image), mve_cam.flen, nvm_cam.radial_distortion);
+-            break;
+-        }
+-        default:
+-            image = mve::image::image_undistort_vsfm<uint8_t>
+-                    (std::dynamic_pointer_cast<mve::ByteImage>(image), mve_cam.flen, nvm_cam.radial_distortion);
+-        }
+-
+         #pragma omp critical
+         texture_views->push_back(TextureView(i, mve_cam, nvm_cam.filename));
+ 
+diff --git a/libs/tex/local_seam_leveling.cpp b/libs/tex/local_seam_leveling.cpp
+index 5decf4b..7c985a2 100644
+--- a/libs/tex/local_seam_leveling.cpp
++++ b/libs/tex/local_seam_leveling.cpp
+@@ -17,18 +17,44 @@ TEX_NAMESPACE_BEGIN
+ 
+ #define STRIP_SIZE 20
+ 
++/* Colors to read from the patches. They are collected first and then read one
++ * patch at a time, so that only that patch has to exist as floats. */
++struct ColorSamples {
++    std::vector<std::vector<std::pair<std::size_t, math::Vec2f> > > of_patch;
++    std::vector<math::Vec3f> colors;
++
++    ColorSamples(std::size_t num_patches) : of_patch(num_patches) {}
++
++    void add(std::size_t patch, math::Vec2f const & pixel) {
++        of_patch[patch].push_back(std::make_pair(colors.size(), pixel));
++        colors.push_back(math::Vec3f(0.0f));
++    }
++
++    void read(std::vector<TexturePatch::Ptr> const & texture_patches) {
++        #pragma omp parallel for schedule(dynamic)
++        for (std::int64_t i = 0; i < static_cast<std::int64_t>(of_patch.size()); ++i) {
++            if (of_patch[i].empty()) continue;
++            TexturePatch copy(*texture_patches[i]);
++            copy.unpack();
++            for (std::pair<std::size_t, math::Vec2f> const & sample : of_patch[i]) {
++                colors[sample.first] = copy.get_pixel_value(sample.second);
++            }
++            std::vector<std::pair<std::size_t, math::Vec2f> >().swap(of_patch[i]);
++        }
++    }
++};
++
+ math::Vec3f
+ mean_color_of_edge_point(std::vector<EdgeProjectionInfo> const & edge_projection_infos,
+-    std::vector<TexturePatch::Ptr> const & texture_patches, float t) {
++    std::vector<TexturePatch::Ptr> const & texture_patches,
++    std::vector<math::Vec3f> const & samples, std::size_t * next_sample) {
+ 
+-    assert(0.0f <= t && t <= 1.0f);
+     math::Accum<math::Vec3f> color_accum(math::Vec3f(0.0f));
+ 
+     for (EdgeProjectionInfo const & edge_projection_info : edge_projection_infos) {
+         TexturePatch::Ptr texture_patch = texture_patches[edge_projection_info.texture_patch_id];
+         if (texture_patch->get_label() == 0) continue;
+-        math::Vec2f pixel = edge_projection_info.p1 * t + (1.0f - t) * edge_projection_info.p2;
+-        math::Vec3f color = texture_patch->get_pixel_value(pixel);
++        math::Vec3f color = samples[(*next_sample)++];
+         if (std::isnan(color[0])) continue;
+         color_accum.add(color, 1.0f);
+     }
+@@ -131,6 +157,34 @@ local_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
+ 
+     std::vector<std::vector<Line> > lines(texture_patches->size());
+     std::vector<std::vector<Pixel> > pixels(texture_patches->size());
++    ColorSamples samples(texture_patches->size());
++    for (std::size_t i = 0; i < edge_projection_infos.size(); ++i) {
++        float max_length = 1;
++        for (EdgeProjectionInfo const & edge_projection_info : edge_projection_infos[i]) {
++            float length = (edge_projection_info.p1 - edge_projection_info.p2).norm();
++            max_length = std::max(max_length, length);
++        }
++        std::size_t const num_samples = std::ceil(max_length * 2.0f);
++        for (std::size_t j = 0; j < num_samples; ++j) {
++            float t = static_cast<float>(j) / (num_samples - 1);
++            for (EdgeProjectionInfo const & edge_projection_info : edge_projection_infos[i]) {
++                if (texture_patches->at(edge_projection_info.texture_patch_id)->get_label() == 0) continue;
++                samples.add(edge_projection_info.texture_patch_id,
++                    edge_projection_info.p1 * t + (1.0f - t) * edge_projection_info.p2);
++            }
++        }
++    }
++    for (std::size_t i = 0; i < vertex_colors.size(); ++i) {
++        std::vector<VertexProjectionInfo> const & projection_infos = vertex_projection_infos[i];
++        if (projection_infos.size() <= 1) continue;
++        for (VertexProjectionInfo const & projection_info : projection_infos) {
++            if (texture_patches->at(projection_info.texture_patch_id)->get_label() == 0) continue;
++            samples.add(projection_info.texture_patch_id, projection_info.projection);
++        }
++    }
++    samples.read(*texture_patches);
++    std::size_t next_sample = 0;
++
+     /* Sample edge colors. */
+     for (std::size_t i = 0; i < edge_projection_infos.size(); ++i) {
+         /* Determine sampling (ensure at least two samples per edge). */
+@@ -143,8 +197,8 @@ local_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
+         std::vector<math::Vec3f> & edge_color = edge_colors[i];
+         edge_color.resize(std::ceil(max_length * 2.0f));
+         for (std::size_t j = 0; j < edge_color.size(); ++j) {
+-            float t = static_cast<float>(j) / (edge_color.size() - 1);
+-            edge_color[j] = mean_color_of_edge_point(edge_projection_infos[i], *texture_patches, t);
++            edge_color[j] = mean_color_of_edge_point(edge_projection_infos[i], *texture_patches,
++                samples.colors, &next_sample);
+         }
+ 
+         for (EdgeProjectionInfo const & edge_projection_info : edge_projection_infos[i]) {
+@@ -165,7 +219,7 @@ local_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
+         for (VertexProjectionInfo const & projection_info : projection_infos) {
+             TexturePatch::Ptr texture_patch = texture_patches->at(projection_info.texture_patch_id);
+             if (texture_patch->get_label() == 0) continue;
+-            math::Vec3f color = texture_patch->get_pixel_value(projection_info.projection);
++            math::Vec3f color = samples.colors[next_sample++];
+             if (color[0] <= 0.9 && color[1] <= 0.9 && color[2] <= 0.9 &&
+                 color[0] >= 0.1 && color[1] >= 0.1 && color[2] >= 0.1) color_accum.add(color, 1.0f);
+         }
+@@ -189,6 +243,8 @@ local_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
+     for (std::int64_t i = 0; i < texture_patches->size(); ++i) {
+ #endif
+         TexturePatch::Ptr texture_patch = texture_patches->at(i);
++        bool const packed = texture_patch->is_packed();
++        texture_patch->unpack();
+         mve::FloatImage::Ptr image = texture_patch->get_image()->duplicate();
+ 
+         /* Apply colors. */
+@@ -209,6 +265,7 @@ local_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
+ 
+         texture_patch->blend(image);
+         texture_patch->release_blending_mask();
++        if (packed) texture_patch->pack();
+         texture_patch_counter.inc();
+     }
+ }
 diff --git a/libs/tex/material_lib.cpp b/libs/tex/material_lib.cpp
 index 569369c..163de4a 100644
 --- a/libs/tex/material_lib.cpp
@@ -304,7 +567,7 @@ index 2bed1da..d0c9cf6 100644
 +            dest->at(pixels[row], channel) = static_cast<float>(x(row, channel));
  }
 diff --git a/libs/tex/texture_atlas.cpp b/libs/tex/texture_atlas.cpp
-index 1b7a95e..e1f61a1 100644
+index 1b7a95e..d8cd935 100644
 --- a/libs/tex/texture_atlas.cpp
 +++ b/libs/tex/texture_atlas.cpp
 @@ -7,7 +7,6 @@
@@ -326,7 +589,7 @@ index 1b7a95e..e1f61a1 100644
              int sx = i - border;
              int sy = j - border;
  
-@@ -77,7 +76,37 @@ float_to_raw_image (mve::FloatImage::ConstPtr image, float vmin, float vmax)
+@@ -77,7 +76,42 @@ float_to_raw_image (mve::FloatImage::ConstPtr image, float vmin, float vmax)
  }
  
  typedef std::vector<std::pair<int, int> > PixelVector;
@@ -337,15 +600,20 @@ index 1b7a95e..e1f61a1 100644
 +    /* Update texture atlas and its validity mask. */
 +
 +
++    if (image->get_type() == mve::IMAGE_TYPE_UINT8 && copy.patch->packed_is_final()) {
++        copy_into<uint8_t>(copy.patch->get_packed(), copy.x, copy.y, std::dynamic_pointer_cast<mve::ByteImage>(image), padding);
++        copy_into<uint8_t>(copy.patch->get_validity_mask(), copy.x, copy.y, validity_mask, padding);
++        return;
++    }
++
++    mve::FloatImage::ConstPtr source = copy.patch->is_packed() ? copy.patch->render() : copy.patch->get_image();
 +    if (image->get_type() == mve::IMAGE_TYPE_FLOAT){
-+        copy_into<float>(copy.patch->get_image(), copy.x, copy.y, std::dynamic_pointer_cast<mve::FloatImage>(image), padding);
++        copy_into<float>(source, copy.x, copy.y, std::dynamic_pointer_cast<mve::FloatImage>(image), padding);
 +    }else if (image->get_type() == mve::IMAGE_TYPE_UINT16){
-+        mve::RawImage::Ptr patch_image = float_to_raw_image(
-+                copy.patch->get_image(), 0.0f, 1.0f);
++        mve::RawImage::Ptr patch_image = float_to_raw_image(source, 0.0f, 1.0f);
 +        copy_into<uint16_t>(patch_image, copy.x, copy.y, std::dynamic_pointer_cast<mve::RawImage>(image), padding);
 +    }else{
-+        mve::ByteImage::Ptr patch_image = mve::image::float_to_byte_image(
-+                copy.patch->get_image(), 0.0f, 1.0f);
++        mve::ByteImage::Ptr patch_image = mve::image::float_to_byte_image(source, 0.0f, 1.0f);
 +        copy_into<uint8_t>(patch_image, copy.x, copy.y, std::dynamic_pointer_cast<mve::ByteImage>(image), padding);
 +    }
 +
@@ -365,7 +633,7 @@ index 1b7a95e..e1f61a1 100644
  
  bool
  TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
-@@ -93,23 +122,8 @@ TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
+@@ -93,23 +127,8 @@ TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
      Rect<int> rect(0, 0, width, height);
      if (!bin->insert(&rect)) return false;
  
@@ -391,7 +659,7 @@ index 1b7a95e..e1f61a1 100644
  
      TexturePatch::Faces const & patch_faces = texture_patch->get_faces();
      TexturePatch::Texcoords const & patch_texcoords = texture_patch->get_texcoords();
-@@ -151,15 +165,17 @@ TextureAtlas::apply_edge_padding(void) {
+@@ -151,15 +170,17 @@ TextureAtlas::apply_edge_padding(void) {
      gauss[6] = 1.0f; gauss[7] = 2.0f; gauss[8] = 1.0f;
      gauss /= 16.0f;
  
@@ -413,7 +681,7 @@ index 1b7a95e..e1f61a1 100644
                      int nx = x + i;
                      int ny = y + j;
                      /* If the invalid pixel has a valid neighbour: */
-@@ -167,8 +183,9 @@ TextureAtlas::apply_edge_padding(void) {
+@@ -167,8 +188,9 @@ TextureAtlas::apply_edge_padding(void) {
                          0 <= ny && ny < height &&
                          validity_mask->at(nx, ny, 0) == 255) {
  
@@ -425,7 +693,7 @@ index 1b7a95e..e1f61a1 100644
                      }
                  }
              }
-@@ -177,11 +194,14 @@ TextureAtlas::apply_edge_padding(void) {
+@@ -177,11 +199,14 @@ TextureAtlas::apply_edge_padding(void) {
  
      mve::ByteImage::Ptr new_validity_mask = validity_mask->duplicate();
  
@@ -441,7 +709,7 @@ index 1b7a95e..e1f61a1 100644
          for (;it != invalid_border_pixels.end(); it++) {
              int x = it->first;
              int y = it->second;
-@@ -228,7 +248,7 @@ TextureAtlas::apply_edge_padding(void) {
+@@ -228,7 +253,7 @@ TextureAtlas::apply_edge_padding(void) {
               new_validity_mask->at(x, y, 0) = 255;
          }
  
@@ -450,7 +718,7 @@ index 1b7a95e..e1f61a1 100644
          for (std::size_t i = 0; i < new_valid_pixels.size(); ++i) {
              int x = new_valid_pixels[i].first;
              int y = new_valid_pixels[i].second;
-@@ -241,11 +261,18 @@ TextureAtlas::apply_edge_padding(void) {
+@@ -241,11 +266,18 @@ TextureAtlas::apply_edge_padding(void) {
                           0 <= ny && ny < height &&
                           new_validity_mask->at(nx, ny, 0) == 0) {
  
@@ -470,7 +738,7 @@ index 1b7a95e..e1f61a1 100644
      }
  }
  
-@@ -283,6 +310,7 @@ TextureAtlas::finalize() {
+@@ -283,6 +315,7 @@ TextureAtlas::finalize() {
      }
  
      this->bin.reset();
@@ -479,10 +747,10 @@ index 1b7a95e..e1f61a1 100644
          this->apply_edge_padding<float>();
      }else if (image->get_type() == mve::IMAGE_TYPE_UINT16){
 diff --git a/libs/tex/texture_atlas.h b/libs/tex/texture_atlas.h
-index b41ed5d..0c1df86 100644
+index b41ed5d..fc7c26a 100644
 --- a/libs/tex/texture_atlas.h
 +++ b/libs/tex/texture_atlas.h
-@@ -48,6 +48,13 @@ class TextureAtlas {
+@@ -48,6 +48,12 @@ class TextureAtlas {
  
          RectangularBin::Ptr bin;
  
@@ -491,13 +759,22 @@ index b41ed5d..0c1df86 100644
 +        std::vector<PendingCopy> pending;
 +
 +        void copy_patch(PendingCopy const & copy);
-+        void copy_pending(void);
 +
          template <typename T>
          void apply_edge_padding(void);
  
+@@ -65,6 +71,9 @@ class TextureAtlas {
+ 
+         bool insert(TexturePatch::ConstPtr texture_patch);
+ 
++        /** Copies the pixels of the inserted patches and lets go of the patches. */
++        void copy_pending(void);
++
+         void finalize(void);
+         bool is_grayscale();
+ };
 diff --git a/libs/tex/texture_patch.cpp b/libs/tex/texture_patch.cpp
-index f98bbbb..208b112 100644
+index f98bbbb..7d334e4 100644
 --- a/libs/tex/texture_patch.cpp
 +++ b/libs/tex/texture_patch.cpp
 @@ -7,7 +7,6 @@
@@ -508,7 +785,190 @@ index f98bbbb..208b112 100644
  
  #include <math/functions.h>
  #include <mve/image_color.h>
-@@ -192,34 +191,35 @@ TexturePatch::blend(mve::FloatImage::ConstPtr orig) {
+@@ -25,11 +24,26 @@ TexturePatch::TexturePatch(int label, std::vector<std::size_t> const & faces,
+     blending_mask = mve::ByteImage::create(get_width(), get_height(), 1);
+ }
+ 
++TexturePatch::TexturePatch(int label, std::vector<std::size_t> const & faces,
++    std::vector<math::Vec2f> const & texcoords, mve::ByteImage::Ptr packed)
++    : label(label), faces(faces), texcoords(texcoords), packed(packed) {
++
++    validity_mask = mve::ByteImage::create(get_width(), get_height(), 1);
++    validity_mask->fill(255);
++    blending_mask = mve::ByteImage::create(get_width(), get_height(), 1);
++}
++
+ TexturePatch::TexturePatch(TexturePatch const & texture_patch) {
+     label = texture_patch.label;
+     faces = std::vector<std::size_t>(texture_patch.faces);
+     texcoords = std::vector<math::Vec2f>(texture_patch.texcoords);
+-    image = texture_patch.image->duplicate();
++    if (texture_patch.image != NULL) {
++        image = texture_patch.image->duplicate();
++    }
++    if (texture_patch.packed != NULL) {
++        packed = texture_patch.packed->duplicate();
++    }
++    pending_adjust = texture_patch.pending_adjust;
+     validity_mask = texture_patch.validity_mask->duplicate();
+     if (texture_patch.blending_mask != NULL) {
+         blending_mask = texture_patch.blending_mask->duplicate();
+@@ -44,7 +58,23 @@ TexturePatch::adjust_colors(std::vector<math::Vec3f> const & adjust_values) {
+ 
+     validity_mask->fill(0);
+ 
++    if (packed != NULL) {
++        /* Only the masks are needed now, the colors follow when rendered. */
++        rasterize_adjustments(adjust_values, validity_mask, blending_mask, NULL);
++        pending_adjust = adjust_values;
++        return;
++    }
++
+     mve::FloatImage::Ptr iadjust_values = mve::FloatImage::create(get_width(), get_height(), 3);
++    rasterize_adjustments(adjust_values, validity_mask, blending_mask, iadjust_values);
++    apply_adjustments(validity_mask, iadjust_values, image);
++}
++
++void
++TexturePatch::rasterize_adjustments(std::vector<math::Vec3f> const & adjust_values,
++    mve::ByteImage::Ptr validity, mve::ByteImage::Ptr blending,
++    mve::FloatImage::Ptr iadjust_values) const {
++
+     for (std::size_t i = 0; i < texcoords.size(); i += 3) {
+         math::Vec2f v1 = texcoords[i];
+         math::Vec2f v2 = texcoords[i + 1];
+@@ -70,16 +100,16 @@ TexturePatch::adjust_colors(std::vector<math::Vec3f> const & adjust_values) {
+                 bool inside = bcoords.minimum() >= 0.0f;
+                 if (inside) {
+                     assert(x != 0 && y != 0);
+-                    for (int c = 0; c < 3; ++c) {
++                    for (int c = 0; iadjust_values != NULL && c < 3; ++c) {
+                         iadjust_values->at(x, y, c) = math::interpolate(
+                             adjust_values[i][c], adjust_values[i + 1][c], adjust_values[i + 2][c],
+                             bcoords[0], bcoords[1], bcoords[2]);
+                     }
+-                    validity_mask->at(x, y, 0) = 255;
+-                    blending_mask->at(x, y, 0) = 255;
++                    validity->at(x, y, 0) = 255;
++                    blending->at(x, y, 0) = 255;
+                 } else {
+ 
+-                    if (validity_mask->at(x, y, 0) == 255)
++                    if (validity->at(x, y, 0) == 255)
+                         continue;
+ 
+                     /* Check whether the pixels distance from the triangle is more than one pixel. */
+@@ -90,31 +120,69 @@ TexturePatch::adjust_colors(std::vector<math::Vec3f> const & adjust_values) {
+                     if (ha > sqrt_2 || hb > sqrt_2 || hc > sqrt_2)
+                         continue;
+ 
+-                    for (int c = 0; c < 3; ++c) {
++                    for (int c = 0; iadjust_values != NULL && c < 3; ++c) {
+                         iadjust_values->at(x, y, c) = math::interpolate(
+                             adjust_values[i][c], adjust_values[i + 1][c], adjust_values[i + 2][c],
+                             bcoords[0], bcoords[1], bcoords[2]);
+                     }
+-                    validity_mask->at(x, y, 0) = 255;
+-                    blending_mask->at(x, y, 0) = 64;
++                    validity->at(x, y, 0) = 255;
++                    blending->at(x, y, 0) = 64;
+                 }
+             }
+         }
+     }
+ 
+-    for (int i = 0; i < image->get_pixel_amount(); ++i) {
+-        if (validity_mask->at(i, 0) != 0){
++}
++
++void
++TexturePatch::apply_adjustments(mve::ByteImage::ConstPtr validity,
++    mve::FloatImage::ConstPtr iadjust_values, mve::FloatImage::Ptr target) const {
++
++    for (int i = 0; i < target->get_pixel_amount(); ++i) {
++        if (validity->at(i, 0) != 0){
+             for (int c = 0; c < 3; ++c) {
+-                image->at(i, c) += iadjust_values->at(i, c);
++                target->at(i, c) += iadjust_values->at(i, c);
+             }
+         } else {
+             math::Vec3f color(0.0f, 0.0f, 0.0f);
+             //DEBUG math::Vec3f color(1.0f, 0.0f, 1.0f);
+-            std::copy(color.begin(), color.end(), &image->at(i, 0));
++            std::copy(color.begin(), color.end(), &target->at(i, 0));
+         }
+     }
+ }
+ 
++mve::FloatImage::Ptr
++TexturePatch::render(void) const {
++    if (packed == NULL) return image->duplicate();
++
++    mve::FloatImage::Ptr result = mve::image::byte_to_float_image(packed);
++    if (!pending_adjust.empty()) {
++        /* Own masks: those of the patch may have changed since the adjustment. */
++        mve::ByteImage::Ptr validity = mve::ByteImage::create(get_width(), get_height(), 1);
++        mve::ByteImage::Ptr blending = mve::ByteImage::create(get_width(), get_height(), 1);
++        validity->fill(0);
++        mve::FloatImage::Ptr iadjust_values = mve::FloatImage::create(get_width(), get_height(), 3);
++        rasterize_adjustments(pending_adjust, validity, blending, iadjust_values);
++        apply_adjustments(validity, iadjust_values, result);
++    }
++    return result;
++}
++
++void
++TexturePatch::unpack(void) {
++    if (packed == NULL) return;
++    image = render();
++    packed.reset();
++    std::vector<math::Vec3f>().swap(pending_adjust);
++}
++
++void
++TexturePatch::pack(void) {
++    /* The same conversion that filling an 8 bit texture atlas does. */
++    packed = mve::image::float_to_byte_image(image, 0.0f, 1.0f);
++    image.reset();
++}
++
+ bool TexturePatch::valid_pixel(math::Vec2f pixel) const {
+     float x = pixel[0];
+     float y = pixel[1];
+@@ -164,7 +232,31 @@ TexturePatch::get_pixel_value(math::Vec2f pixel) const {
+     assert(valid_pixel(pixel));
+ 
+     math::Vec3f color;
+-    image->linear_at(pixel[0], pixel[1], *color);
++    if (packed == NULL) {
++        image->linear_at(pixel[0], pixel[1], *color);
++        return color;
++    }
++
++    /* As linear_at on the float image. Adjusted patches must be unpacked first. */
++    assert(pending_adjust.empty());
++    int const w = packed->width();
++    int const h = packed->height();
++    float const x = std::max(0.0f, std::min(static_cast<float>(w - 1), pixel[0]));
++    float const y = std::max(0.0f, std::min(static_cast<float>(h - 1), pixel[1]));
++    int const floor_x = static_cast<int>(x);
++    int const floor_y = static_cast<int>(y);
++    int const floor_xp1 = std::min(floor_x + 1, w - 1);
++    int const floor_yp1 = std::min(floor_y + 1, h - 1);
++    float const w1 = x - static_cast<float>(floor_x);
++    float const w0 = 1.0f - w1;
++    float const w3 = y - static_cast<float>(floor_y);
++    float const w2 = 1.0f - w3;
++    for (int c = 0; c < 3; ++c) {
++        color[c] = math::interpolate<float>(
++            packed->at(floor_x, floor_y, c) / 255.0f, packed->at(floor_xp1, floor_y, c) / 255.0f,
++            packed->at(floor_x, floor_yp1, c) / 255.0f, packed->at(floor_xp1, floor_yp1, c) / 255.0f,
++            w0 * w2, w1 * w2, w0 * w3, w1 * w3);
++    }
+     return color;
+ }
+ 
+@@ -192,34 +284,35 @@ TexturePatch::blend(mve::FloatImage::ConstPtr orig) {
  }
  
  typedef std::vector<std::pair<int, int> > PixelVector;
@@ -552,7 +1012,7 @@ index f98bbbb..208b112 100644
                      }
                  }
              }
-@@ -228,11 +228,14 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+@@ -228,11 +321,14 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
  
      mve::ByteImage::Ptr inner_pixel = validity_mask->duplicate();
  
@@ -569,7 +1029,7 @@ index f98bbbb..208b112 100644
  
          /* Mark the new invalid pixels invalid in the validity mask. */
          for (it = new_invalid_pixels.begin(); it != new_invalid_pixels.end(); ++it) {
-@@ -242,7 +245,7 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+@@ -242,7 +338,7 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
               inner_pixel->at(x, y, 0) = 0;
          }
  
@@ -578,7 +1038,7 @@ index f98bbbb..208b112 100644
          for (it = new_invalid_pixels.begin(); it != new_invalid_pixels.end(); ++it) {
               int x = it->first;
               int y = it->second;
-@@ -255,11 +258,18 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+@@ -255,11 +351,18 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
                           0 <= ny && ny < height &&
                           inner_pixel->at(nx, ny, 0) == 255) {
  
@@ -598,7 +1058,7 @@ index f98bbbb..208b112 100644
      }
  
      /* Sanitize blending mask. */
-@@ -287,7 +297,7 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
+@@ -287,7 +390,7 @@ TexturePatch::prepare_blending_mask(std::size_t strip_width){
      }
  
      /* Mark all border pixels. */
@@ -607,62 +1067,167 @@ index f98bbbb..208b112 100644
      for (it = valid_border_pixels.begin(); it != valid_border_pixels.end(); ++it) {
           int x = it->first;
           int y = it->second;
-diff --git a/libs/tex/generate_texture_views.cpp b/libs/tex/generate_texture_views.cpp
-index 98fb0cb..a2ec9a1 100644
---- a/libs/tex/generate_texture_views.cpp
-+++ b/libs/tex/generate_texture_views.cpp
-@@ -198,46 +198,19 @@ from_nvm_scene(std::string const & nvm_file,
-         mve::CameraInfo& mve_cam = cameras[i];
-         mve::NVMCameraInfo const& nvm_cam = nvm_cams[i];
+diff --git a/libs/tex/texture_patch.h b/libs/tex/texture_patch.h
+index 4ea2a6c..48aab07 100644
+--- a/libs/tex/texture_patch.h
++++ b/libs/tex/texture_patch.h
+@@ -40,7 +40,34 @@ class TexturePatch {
+         mve::ByteImage::Ptr validity_mask;
+         mve::ByteImage::Ptr blending_mask;
  
--        mve::ImageBase::Ptr image = nullptr;
-+        /* Only the size of the image is needed here. The pixels are decoded
-+         * later, when a texture view is loaded. */
-+        mve::image::ImageHeaders header;
-         try {
--            image = mve::image::load_file(nvm_cam.filename);
--        } catch (...) {}
++        /* Patches cut from 8 bit photos stay 8 bit (a quarter of the memory of
++         * floats). image is then empty, and the color adjustments that are
++         * still to be applied are kept per texture coordinate. */
++        mve::ByteImage::Ptr packed;
++        std::vector<math::Vec3f> pending_adjust;
++
++        void rasterize_adjustments(std::vector<math::Vec3f> const & adjust_values,
++            mve::ByteImage::Ptr validity, mve::ByteImage::Ptr blending,
++            mve::FloatImage::Ptr iadjust_values) const;
++        void apply_adjustments(mve::ByteImage::ConstPtr validity,
++            mve::FloatImage::ConstPtr iadjust_values, mve::FloatImage::Ptr target) const;
++
+     public:
++        /** Constructs a texture patch that keeps its 8 bit pixels. */
++        TexturePatch(int _label, std::vector<std::size_t> const & _faces,
++            std::vector<math::Vec2f> const & _texcoords, mve::ByteImage::Ptr _packed);
++        static TexturePatch::Ptr create(int label, std::vector<std::size_t> const & faces,
++            std::vector<math::Vec2f> const & texcoords, mve::ByteImage::Ptr packed);
++
++        bool is_packed(void) const;
++        /** True if the 8 bit pixels are exactly what the patch looks like. */
++        bool packed_is_final(void) const;
++        mve::ByteImage::ConstPtr get_packed(void) const;
++        /** The float image of the patch. Newly made if the patch is packed. */
++        mve::FloatImage::Ptr render(void) const;
++        void unpack(void);
++        void pack(void);
++
+         /** Constructs a texture patch. */
+         TexturePatch(int _label, std::vector<std::size_t> const & _faces,
+             std::vector<math::Vec2f>  const & _texcoords, mve::FloatImage::Ptr _image);
+@@ -99,6 +126,27 @@ TexturePatch::create(int label, std::vector<std::size_t> const & faces,
+     return std::make_shared<TexturePatch>(label, faces, texcoords, image);
+ }
+ 
++inline TexturePatch::Ptr
++TexturePatch::create(int label, std::vector<std::size_t> const & faces,
++    std::vector<math::Vec2f> const & texcoords, mve::ByteImage::Ptr packed) {
++    return std::make_shared<TexturePatch>(label, faces, texcoords, packed);
++}
++
++inline bool
++TexturePatch::is_packed(void) const {
++    return packed != NULL;
++}
++
++inline bool
++TexturePatch::packed_is_final(void) const {
++    return packed != NULL && pending_adjust.empty();
++}
++
++inline mve::ByteImage::ConstPtr
++TexturePatch::get_packed(void) const {
++    return packed;
++}
++
+ inline TexturePatch::Ptr
+ TexturePatch::duplicate(void) {
+     return Ptr(new TexturePatch(*this));
+@@ -111,12 +159,12 @@ TexturePatch::get_label(void) const {
+ 
+ inline int
+ TexturePatch::get_width(void) const {
+-    return image->width();
++    return packed != NULL ? packed->width() : image->width();
+ }
+ 
+ inline int
+ TexturePatch::get_height(void) const {
+-    return image->height();
++    return packed != NULL ? packed->height() : image->height();
+ }
+ 
+ inline mve::FloatImage::Ptr
+diff --git a/libs/tex/texture_view.cpp b/libs/tex/texture_view.cpp
+index 5eca282..721b9d8 100644
+--- a/libs/tex/texture_view.cpp
++++ b/libs/tex/texture_view.cpp
+@@ -93,27 +93,20 @@ TextureView::load_image(void) {
+ 
+ void
+ TextureView::erode_validity_mask(void) {
+-    std::vector<bool> eroded_validity_mask(validity_mask);
 -
--        if (image == nullptr){
--            try{
--                image = mve::image::load_tiff_16_file(nvm_cam.filename);
--            }catch (...) {}
--        }
--
--        if (image == nullptr){
--            try{
--                image = mve::image::load_tiff_float_file(nvm_cam.filename);
--            }catch(const std::exception &e){
--                std::cerr << "Failed to load " << nvm_cam.filename << ": " << e.what();
--                exit(1);
+-    for (int y = 0; y < height; ++y) {
+-        for (int x = 0; x < width; ++x) {
+-            if (x == 0 || x == width - 1 || y == 0 || y == height - 1) {
+-                validity_mask[x + y * width] = false;
+-                continue;
 -            }
-+            header = mve::image::load_file_headers(nvm_cam.filename);
-+        } catch (std::exception const& e) {
-+            std::cerr << "Failed to load " << nvm_cam.filename << ": " << e.what();
-+            std::exit(EXIT_FAILURE);
+-
+-            if (validity_mask[x + y * width]) continue;
+-            for (int j = -1; j <= 1; ++j) {
+-                for (int i = -1; i <= 1; ++i) {
+-                    int const nx = x + i;
+-                    int const ny = y + j;
+-                    eroded_validity_mask[nx + ny * width] = false;
+-                }
++    /* Most images have few invalid pixels or none, so only visit those. */
++    for (math::Vec2i const & pixel : invalid_pixels) {
++        int const x = pixel[0];
++        int const y = pixel[1];
++        if (x == 0 || x == width - 1 || y == 0 || y == height - 1) continue;
++
++        for (int j = -1; j <= 1; ++j) {
++            for (int i = -1; i <= 1; ++i) {
++                int const nx = x + i;
++                int const ny = y + j;
++                validity_mask[nx + ny * width] = false;
+             }
          }
- 
--        int const maxdim = std::max(image->width(), image->height());
-+        int const maxdim = std::max(header.width, header.height);
-         mve_cam.flen = mve_cam.flen / static_cast<float>(maxdim);
- 
+     }
 -
--        switch (image->get_type()) {
--        case mve::IMAGE_TYPE_FLOAT: {
--            image = mve::image::image_undistort_vsfm<float>
--                    (std::dynamic_pointer_cast<mve::FloatImage>(image), mve_cam.flen, nvm_cam.radial_distortion);
--            break;
--        }
--        case mve::IMAGE_TYPE_UINT16: {
--            image = mve::image::image_undistort_vsfm<uint16_t>
--                    (std::dynamic_pointer_cast<mve::RawImage>(image), mve_cam.flen, nvm_cam.radial_distortion);
--            break;
--        }
--        default:
--            image = mve::image::image_undistort_vsfm<uint8_t>
--                    (std::dynamic_pointer_cast<mve::ByteImage>(image), mve_cam.flen, nvm_cam.radial_distortion);
--        }
--
-         #pragma omp critical
-         texture_views->push_back(TextureView(i, mve_cam, nvm_cam.filename));
+-    validity_mask.swap(eroded_validity_mask);
+ }
  
+ bool
+diff --git a/libs/tex/texture_view.h b/libs/tex/texture_view.h
+index 8be57cf..02e2bed 100644
+--- a/libs/tex/texture_view.h
++++ b/libs/tex/texture_view.h
+@@ -55,6 +55,7 @@ class TextureView {
+         mve::ByteImage::Ptr image_mask;
+         mve::ImageBase::Ptr gradient_magnitude;
+         std::vector<bool> validity_mask;
++        std::vector<math::Vec2i> invalid_pixels;
+         bool grayscale;
+ 
+     public:
+@@ -224,6 +225,7 @@ inline void
+ TextureView::release_validity_mask(void) {
+     assert(validity_mask.size() == static_cast<std::size_t>(width * height));
+     validity_mask = std::vector<bool>();
++    invalid_pixels = std::vector<math::Vec2i>();
+ }
+ 
+ inline void
+@@ -242,7 +244,9 @@ template <typename T>
+ void
+ TextureView::generate_validity_mask(void) {
+     assert(image != NULL);
+-    validity_mask.resize(width * height, true);
++    /* Not resize(), which adds one bit at a time with MSVC */
++    validity_mask = std::vector<bool>(static_cast<std::size_t>(width) * height, true);
++    invalid_pixels.clear();
+     mve::ByteImage::Ptr checked = mve::ByteImage::create(width, height, 1);
+     typename mve::Image<T>::Ptr image = get_image<T>();
+ 
+@@ -272,6 +276,7 @@ TextureView::generate_validity_mask(void) {
+ 
+         if (sum == 0.0) {
+             validity_mask[x + y * width] = false;
++            invalid_pixels.push_back(pixel);
+ 
+             std::vector<math::Vec2i> neighbours;
+             neighbours.push_back(math::Vec2i(x + 1, y));

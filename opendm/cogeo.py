@@ -35,6 +35,8 @@ def convert_to_cogeo(src_path, blocksize=256, max_workers=1, compression="DEFLAT
         'src_path': src_path,
         'tmpfile': tmpfile,
         'compress': compression,
+        # Half the time of the default level, for files that are about 3% larger
+        'level': '-co LEVEL=1 ' if compression == 'DEFLATE' else '',
         'predictor': '2' if compression in ['LZW', 'DEFLATE'] else '1',
     }
 
@@ -43,7 +45,7 @@ def convert_to_cogeo(src_path, blocksize=256, max_workers=1, compression="DEFLAT
                 "-of COG "
                 "-co NUM_THREADS={threads} "
                 "-co BLOCKSIZE={blocksize} "
-                "-co COMPRESS={compress} "
+                "-co COMPRESS={compress} {level}"
                 "-co PREDICTOR={predictor} "
                 "-co BIGTIFF=IF_SAFER "
                 "-co RESAMPLING=NEAREST "

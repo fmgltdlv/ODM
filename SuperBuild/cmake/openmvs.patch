@@ -489,7 +489,7 @@ index e824eae..69cfe90 100644
  	BasicPLY::Vertex vertex;
  	FOREACH(i, points) {
 diff --git a/libs/MVS/SceneDensify.cpp b/libs/MVS/SceneDensify.cpp
-index 4e4bcb4..8a27aec 100644
+index 4e4bcb4..b5e875a 100644
 --- a/libs/MVS/SceneDensify.cpp
 +++ b/libs/MVS/SceneDensify.cpp
 @@ -32,6 +32,9 @@
@@ -803,14 +803,14 @@ index 4e4bcb4..8a27aec 100644
 +						candidate.idxImage = neighbor.ID;
 +						DepthData& depthDataB = arrDepthData[candidate.idxImage];
 +						if (depthDataB.IsEmpty() || arrDepthIdx[candidate.idxImage].empty())
- 							continue;
++							continue;
 +						const Image& imageDataB = scene.images[candidate.idxImage];
 +						const Point3f pt(imageDataB.camera.ProjectPointP3(ref.point));
 +						if (pt.z <= 0)
 +							continue;
 +						const ImageRef xB(ROUND2INT(pt.x/pt.z), ROUND2INT(pt.y/pt.z));
 +						if (!depthDataB.depthMap.isInside(xB))
-+							continue;
+ 							continue;
 +						candidate.x = xB;
 +						candidate.pDepth = &depthDataB.depthMap(xB);
 +						candidate.depth = *candidate.pDepth;
@@ -1022,7 +1022,80 @@ index 4e4bcb4..8a27aec 100644
  		VERBOSE("Selecting images for dense reconstruction completed: %d images (%s)", data.images.GetSize(), TD_TIMER_GET_FMT().c_str());
  	}
  	}
-@@ -2481,6 +2655,12 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2476,11 +2650,85 @@ void Scene::DenseReconstructionFilter(void* pData)
+ } // DenseReconstructionFilter
+ /*----------------------------------------------------------------*/
+ 
++#ifdef _USE_CUDA
++// Count the visibility votes of PointCloudFilter() on the GPU, with the library
++// odm_gpu_visibility. Returns false if that is not possible.
++static bool PointVisibilityCUDA(const PointCloud& pointcloud, const ImageArr& images, IntArr& visibility)
++{
++	if (SEACAVE::CUDA::desiredDeviceID < -1 || getenv("ODM_NO_GPU_VISIBILITY") != NULL || pointcloud.IsEmpty())
++		return false;
++	typedef int (*FncVisibility)(const float*, const uint16_t*, int64_t, const float*, int, const int64_t*, const uint32_t*, int*);
++	typedef const char* (*FncError)();
++	#ifdef _MSC_VER
++	CLinkLib lib("odm_gpu_visibility.dll");
++	#else
++	CLinkLib lib("libodm_gpu_visibility.so");
++	#endif
++	if (!lib.IsLoaded())
++		return false;
++	const FncVisibility fncVisibility((FncVisibility)lib.GetFunction("odm_gpu_visibility"));
++	const FncError fncError((FncError)lib.GetFunction("odm_gpu_visibility_error"));
++	if (fncVisibility == NULL || fncError == NULL)
++		return false;
++	TD_TIMER_STARTD();
++	STATIC_ASSERT(sizeof(PointCloud::Point) == sizeof(float)*3);
++
++	// list the points seen by each image
++	const size_t numPoints(pointcloud.GetSize());
++	std::vector<uint16_t> weights(numPoints);
++	std::vector<int64_t> viewStart(images.size()+1, 0);
++	for (size_t i=0; i<numPoints; ++i) {
++		const PointCloud::ViewArr& views = pointcloud.pointViews[(PointCloud::Index)i];
++		weights[i] = (uint16_t)views.size();
++		for (PointCloud::View idxView: views)
++			++viewStart[idxView+1];
++	}
++	for (size_t i=0; i<images.size(); ++i)
++		viewStart[i+1] += viewStart[i];
++	std::vector<uint32_t> viewPoints((size_t)viewStart.back());
++	std::vector<int64_t> next(viewStart.begin(), viewStart.end()-1);
++	for (size_t i=0; i<numPoints; ++i)
++		for (PointCloud::View idxView: pointcloud.pointViews[(PointCloud::Index)i])
++			viewPoints[(size_t)next[idxView]++] = (uint32_t)i;
++
++	std::vector<float> cameras(images.size()*8, 0.f);
++	FOREACH(idxImage, images) {
++		if (viewStart[idxImage] == viewStart[idxImage+1])
++			continue;
++		const Image& image = images[idxImage];
++		const Point3f C(Cast<float>(image.camera.C)), D(Cast<float>(image.camera.Direction()));
++		// largest angle between the viewing direction and a corner of the image
++		const Matrix3x3& K = image.camera.K;
++		const REAL x(MAXF(K(0,2), REAL(image.width)-K(0,2))/K(0,0));
++		const REAL y(MAXF(K(1,2), REAL(image.height)-K(1,2))/K(1,1));
++		float* const c = cameras.data()+(size_t)idxImage*8;
++		c[0] = C.x; c[1] = C.y; c[2] = C.z;
++		c[3] = D.x; c[4] = D.y; c[5] = D.z;
++		c[6] = float(image.ComputeFOV(0)/image.width);
++		c[7] = (float)atan(sqrt(x*x+y*y));
++	}
++
++	if (fncVisibility((const float*)pointcloud.points.data(), weights.data(), (int64_t)numPoints,
++			cameras.data(), (int)images.size(), viewStart.data(), viewPoints.data(), visibility.data()) != 0) {
++		VERBOSE("warning: point visibility checks failed on the GPU (%s), using the CPU", fncError());
++		return false;
++	}
++	DEBUG_EXTRA("Point visibility checks done on the GPU (%s)", TD_TIMER_GET_FMT().c_str());
++	return true;
++}
++#endif // _USE_CUDA
++
+ // filter point-cloud based on camera-point visibility intersections
+ void Scene::PointCloudFilter(int thRemove)
  {
  	TD_TIMER_STARTD();
  
@@ -1035,7 +1108,7 @@ index 4e4bcb4..8a27aec 100644
  	typedef TOctree<PointCloud::PointArr,PointCloud::Point::Type,3,uint32_t> Octree;
  	struct Collector {
  		typedef Octree::IDX_TYPE IDX;
-@@ -2496,19 +2676,12 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2496,19 +2744,12 @@ void Scene::PointCloudFilter(int thRemove)
  		PointCloud::Index idxPoint;
  		Real distance;
  		int weight;
@@ -1059,7 +1132,7 @@ index 4e4bcb4..8a27aec 100644
  		inline void Init(PointCloud::Index _idxPoint, const PointCloud::Point& X, int _weight) {
  			const Real thMaxDepth(1.02f);
  			idxPoint =_idxPoint;
-@@ -2527,50 +2700,61 @@ void Scene::PointCloudFilter(int thRemove)
+@@ -2527,51 +2768,68 @@ void Scene::PointCloudFilter(int thRemove)
  			FOREACHRAWPTR(pIdx, idices, size) {
  				const PointCloud::Index idx(*pIdx);
  				if (coneIntersect.Classify(pointcloud.points[idx], dist) == VISIBLE && !IsDepthSimilar(distance, dist, thSimilar)) {
@@ -1081,11 +1154,17 @@ index 4e4bcb4..8a27aec 100644
 -	typedef CLISTDEF2(Collector) Collectors;
 +	typedef std::vector<std::unique_ptr<Collector>> Collectors;
  
++	IntArr visibility(pointcloud.GetSize()); visibility.Memset(0);
++	#ifdef _USE_CUDA
++	if (!PointVisibilityCUDA(pointcloud, images, visibility))
++	#endif
++	{
++	visibility.Memset(0);
  	// create octree to speed-up search
  	Octree octree(pointcloud.points, [](Octree::IDX_TYPE size, Octree::Type /*radius*/) {
  		return size > 128;
  	});
- 	IntArr visibility(pointcloud.GetSize()); visibility.Memset(0);
+-	IntArr visibility(pointcloud.GetSize()); visibility.Memset(0);
 -	Collectors collectors; collectors.reserve(images.size());
 -	FOREACH(idxView, images) {
 -		const Image& image = images[idxView];
@@ -1136,8 +1215,10 @@ index 4e4bcb4..8a27aec 100644
 +	}
 +	#endif
  	progress.close();
++	}
  
  	#if TD_VERBOSE != TD_VERBOSE_OFF
+ 	if (g_nVerbosityLevel > 2) {
 diff --git a/libs/MVS/SceneDensify.h b/libs/MVS/SceneDensify.h
 index 72473ad..7cae175 100644
 --- a/libs/MVS/SceneDensify.h

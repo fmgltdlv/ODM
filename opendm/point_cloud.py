@@ -128,7 +128,7 @@ def split(input_point_cloud, outdir, filename_template, capacity, dims=None):
     return [os.path.join(outdir, f) for f in os.listdir(outdir)]
 
 
-def filter(input_point_cloud, output_point_cloud, output_stats, standard_deviation=2.5, sample_radius=0, boundary=None, max_concurrency=1):
+def filter(input_point_cloud, output_point_cloud, output_stats, standard_deviation=2.5, sample_radius=0, boundary=None, max_concurrency=1, use_gpu=False):
     """
     Filters a point cloud
     """
@@ -160,7 +160,9 @@ def filter(input_point_cloud, output_point_cloud, output_stats, standard_deviati
             f.write(as_geojson(boundary))
         args.append('--boundary "%s"' % boundary_json_file)
 
-    system.run('"%s" %s' % (context.fpcfilter_path, " ".join(args)))
+    # FPCFilter goes on with the CPU if the GPU cannot be used
+    env_vars = {'ODM_GPU_POINT_FILTER': '1'} if use_gpu and not os.environ.get('ODM_NO_GPU_POINT_FILTER') else {}
+    system.run('"%s" %s' % (context.fpcfilter_path, " ".join(args)), env_vars=env_vars)
 
     if not os.path.exists(output_point_cloud):
         log.ODM_WARNING("{} not found, filtering has failed.".format(output_point_cloud))

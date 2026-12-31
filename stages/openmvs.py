@@ -93,6 +93,7 @@ class ODMOpenMVSStage(types.ODM_Stage):
                 gpu_config.append("--cuda-device -1")
             else:
                 gpu_config.append("--cuda-device -2")
+            densify_path = context.omvs_densify_path if use_gpu else context.omvs_densify_cpu_path
 
             # DensifyPointCloud estimates the ROI and runs tower detection on
             # every invocation, so these go to the split, fuse and filter calls too.
@@ -141,7 +142,7 @@ class ODMOpenMVSStage(types.ODM_Stage):
                 if args.pc_filter > 0 and not pc_tile:
                     filter_config.append("--filter-fused-point-cloud %s" % filter_point_th)
 
-                system.run('"%s" "%s" %s' % (context.omvs_densify_path, 
+                system.run('"%s" "%s" %s' % (densify_path, 
                                         openmvs_scene_file,
                                         ' '.join(config + gpu_config + extra_config + filter_config)))
             
@@ -153,6 +154,7 @@ class ODMOpenMVSStage(types.ODM_Stage):
                 if e.errorCode == 1 and use_gpu:
                     log.ODM_WARNING("OpenMVS failed with GPU, is your graphics card driver up to date? Falling back to CPU.")
                     gpu_config = ["--cuda-device -2"]
+                    densify_path = context.omvs_densify_cpu_path
                     run_densify()
                 elif (e.errorCode == 137 or e.errorCode == 143 or e.errorCode == 3221226505) and os.path.exists(scene_dense_ply):
                     log.ODM_WARNING("OpenMVS filtering ran out of memory, visibility checks will be skipped.")
@@ -183,7 +185,7 @@ class ODMOpenMVSStage(types.ODM_Stage):
                     '-w "%s"' % depthmaps_dir, 
                     "-v 0",
                 ]
-                system.run('"%s" "%s" %s' % (context.omvs_densify_path, 
+                system.run('"%s" "%s" %s' % (densify_path, 
                                         openmvs_scene_file,
                                         ' '.join(config + gpu_config + extra_config)))
                 
@@ -224,7 +226,7 @@ class ODMOpenMVSStage(types.ODM_Stage):
                         ]
 
                         try:
-                            system.run('"%s" "%s" %s' % (context.omvs_densify_path, sf, ' '.join(config + gpu_config + extra_config)))
+                            system.run('"%s" "%s" %s' % (densify_path, sf, ' '.join(config + gpu_config + extra_config)))
                         except:
                             log.ODM_WARNING("Sub-scene %s could not be reconstructed, skipping..." % sf)
 
@@ -234,7 +236,7 @@ class ODMOpenMVSStage(types.ODM_Stage):
                         else:
                             # Filter
                             if args.pc_filter > 0:
-                                system.run('"%s" "%s" --filter-point-cloud %s -v 0 --archive-type 3 %s' % (context.omvs_densify_path, scene_dense_mvs, filter_point_th, ' '.join(gpu_config + extra_config)))
+                                system.run('"%s" "%s" --filter-point-cloud %s -v 0 --archive-type 3 %s' % (densify_path, scene_dense_mvs, filter_point_th, ' '.join(gpu_config + extra_config)))
                             else:
                                 # Just rename
                                 log.ODM_INFO("Skipped filtering, %s --> %s" % (scene_ply_unfiltered, scene_ply))
