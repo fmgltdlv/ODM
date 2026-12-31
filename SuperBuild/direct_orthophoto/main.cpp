@@ -39,6 +39,7 @@ const float OUTLIER = 1e-5f;   // quality of a photo that sees something else
 const int MARGIN = 24;         // pixels at the border of the photos that are not used
 const float STEP = 0.5f;       // height difference (m) around a cell that makes the viewing angle matter
 const int SIMILAR = 20;        // largest color difference between photos that show the same thing
+const float PRESENCE = 0.3f;   // share of the photos that must show a whole object to keep it
 
 // Position in the original photo for some pixels of the undistorted one:
 // every few of them, plus the last one
@@ -229,6 +230,7 @@ class Ortho {
     const Surface &surface;
     std::vector<View> &views;
     double xMin, yMax, gsd, agreement;
+    bool whole;
     int width, height, cw, ch;
     std::vector<float> cz, ctop;
     std::vector<uint8_t> has;
@@ -512,6 +514,81 @@ class Ortho {
         }
     }
 
+    // something that was there for part of the flight: show all of it or none of it
+    void wholeObjects() {
+        if (!whole) return;
+        const auto overhead = [&](size_t i, const Candidate &q) {
+            const View &v = views[q.view];
+            const double x = cellX(i%cw), y = cellY(i/cw), dx = v.C[0] - x, dy = v.C[1] - y, dz = v.C[2] - cz[i];
+            const double cos2 = dz*dz/(dx*dx + dy*dy + dz*dz);
+            return (float)(cos2*cos2*v.R[8]*v.R[8]);
+        };
+        // cells where most photos agree, and the one from above shows something else
+        cv::Mat disputed = cv::Mat::zeros(ch, cw, CV_8U);
+        std::vector<int32_t> top(has.size(), -1), common(has.size(), -1);
+        #pragma omp parallel for schedule(dynamic, 1024)
+        for (int64_t i = 0; i < (int64_t)has.size(); ++i) {
+            if (!has[i]) continue;
+            const Candidate *c = &candidates[i*CANDIDATES];
+            int seen[CANDIDATES], m = 0;
+            for (int j = 0; j < CANDIDATES && c[j].view >= 0; ++j) if (!c[j].hidden) seen[m++] = j;
+            if (m < 4) continue;
+            int most = 0, center = 0; float best = -1;
+            for (int a = 0; a < m; ++a) {
+                int n = 0;
+                for (int b = 0; b < m; ++b) n += differ(c[seen[a]], c[seen[b]]) <= SIMILAR;
+                if (n > most) { most = n; center = seen[a]; }
+                const float o = overhead(i, c[seen[a]]);
+                if (o > best) { best = o; top[i] = seen[a]; }
+            }
+            common[i] = center;
+            if (most*2 >= m && differ(c[top[i]], c[center]) > 2*SIMILAR) disputed.data[i] = 255;
+        }
+        // compact areas of the size of a vehicle, not the strips along the sides of things
+        cv::Mat areas, labels, stats, centres;
+        cv::morphologyEx(disputed, areas, cv::MORPH_CLOSE, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+        cv::morphologyEx(areas, areas, cv::MORPH_OPEN, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
+        cv::dilate(areas, areas, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+        const int count = cv::connectedComponentsWithStats(areas, labels, stats, centres);
+        std::vector<std::vector<int64_t>> cells(count);
+        for (int64_t i = 0; i < (int64_t)has.size(); ++i) if (has[i] && labels.at<int>(i/cw, i%cw)) cells[labels.at<int>(i/cw, i%cw)].push_back(i);
+        int kept = 0, removed = 0;
+        for (int o = 1; o < count; ++o) {
+            if (cells[o].size() < 80 || cells[o].size() > 2500) continue;
+            // how many of the photos show what the one from above shows
+            double presence = 0; int n = 0;
+            std::map<int32_t, int> vote;
+            for (int64_t i: cells[o]) {
+                if (!disputed.data[i]) continue;
+                const Candidate *c = &candidates[i*CANDIDATES], &t = c[top[i]], &b = c[common[i]];
+                int like = 0, m = 0;
+                for (int j = 0; j < CANDIDATES && c[j].view >= 0; ++j) if (!c[j].hidden) {
+                    const bool shows = differ(c[j], t) < differ(c[j], b);
+                    like += shows; ++m;
+                    vote[c[j].view] += shows ? 1 : -1;
+                }
+                presence += (double)like/m; ++n;
+            }
+            if (!n) continue;
+            presence /= n;
+            const bool keep = presence >= PRESENCE;
+            ++(keep ? kept : removed);
+            for (int64_t i: cells[o]) {
+                Candidate *c = &candidates[i*CANDIDATES];
+                float best = 0;
+                for (int j = 0; j < CANDIDATES && c[j].view >= 0; ++j) if (!c[j].hidden) {
+                    const auto f = vote.find(c[j].view);
+                    const bool shows = f != vote.end() && f->second > 0;
+                    if (shows == keep) { c[j].quality = overhead(i, c[j]); c[j].outlier = 0; c[j].edge = 0; best = std::max(best, c[j].quality); }
+                    else { c[j].quality = overhead(i, c[j])*OUTLIER; c[j].outlier = 1; }
+                }
+                if (best > 0) for (int j = 0; j < CANDIDATES && c[j].view >= 0; ++j) if (!c[j].hidden && !c[j].outlier)
+                    c[j].quality *= (float)std::pow(c[j].quality/best, 8);
+            }
+        }
+        std::printf("Whole objects: %d kept, %d removed\n", kept, removed);
+    }
+
     // overhead photos, in large areas, that meet where they look alike
     void choose() {
         std::vector<float> top;
@@ -733,8 +810,8 @@ class Ortho {
     }
 
 public:
-    Ortho(const Surface &s, std::vector<View> &v, double resolution, double agree):
-            surface(s), views(v), gsd(1/resolution), agreement(agree) {
+    Ortho(const Surface &s, std::vector<View> &v, double resolution, double agree, bool objects):
+            surface(s), views(v), gsd(1/resolution), agreement(agree), whole(objects) {
         xMin = s.x0; yMax = s.y0;
         width = (int)std::ceil(s.width*s.dx/gsd - 1e-6); height = (int)std::ceil(-s.height*s.dy/gsd - 1e-6);
         cw = (width + CELL - 1)/CELL; ch = (height + CELL - 1)/CELL;
@@ -757,7 +834,7 @@ public:
         for (int i = 0; i < (int)views.size(); ++i) errors.run([&] { look(i, top, locks); });
         errors.check();
         timer("Look at the photos");
-        findOutliers(); refine(); choose();
+        findOutliers(); refine(); wholeObjects(); choose();
         timer("Choose photos");
         level();
         timer("Even out colors");
@@ -819,6 +896,7 @@ public:
 int main(int argc, char **argv) {
     std::string views, dsm, out, corners, srs;
     double resolution = 0, east = 0, north = 0, agreement = 0.6;
+    bool whole = false;
     char **options = nullptr;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -831,6 +909,7 @@ int main(int argc, char **argv) {
             else if (a == "-outputCornerFile") corners = v;
             else if (a == "-resolution") resolution = std::stod(v);
             else if (a == "-agreement") agreement = std::stod(v);
+            else if (a == "-wholeObjects") whole = std::stoi(v) != 0;
             else if (a == "-utm_east_offset") east = std::stod(v);
             else if (a == "-utm_north_offset") north = std::stod(v);
             else if (a == "-a_srs") srs = v;
@@ -840,13 +919,13 @@ int main(int argc, char **argv) {
         }
         if (views.empty() || dsm.empty() || out.empty() || !(resolution > 0))
             throw std::runtime_error("Usage: direct_orthophoto -views <list> -dsm <file> -outputFile <file> -resolution <pixels/m> "
-                                     "[-outputCornerFile <file>] [-utm_east_offset <m>] [-utm_north_offset <m>] [-a_srs <srs>] [-agreement <0-1>] [-threads <n>] [-co <NAME=VALUE>]");
+                                     "[-outputCornerFile <file>] [-utm_east_offset <m>] [-utm_north_offset <m>] [-a_srs <srs>] [-agreement <0-1>] [-wholeObjects <0|1>] [-threads <n>] [-co <NAME=VALUE>]");
         GDALAllRegister();
         cv::setNumThreads(1);  // the photos are already processed in parallel
         omp_set_dynamic(0);
         const Surface surface(dsm);
         std::vector<View> list = readViews(views);
-        Ortho ortho(surface, list, resolution, agreement);
+        Ortho ortho(surface, list, resolution, agreement, whole);
         ortho.run();
         ortho.save(out, srs, east, north, options);
         if (!corners.empty()) ortho.corners(corners);
