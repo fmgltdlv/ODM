@@ -8,7 +8,7 @@ from opendm import types
 from opendm import gsd
 from opendm import orthophoto
 from opendm.osfm import is_submodel
-from opendm.concurrency import get_max_memory_mb
+from opendm.concurrency import get_max_memory_mb, get_total_memory, wait_for_background_task
 from opendm.cutline import compute_cutline
 from opendm.utils import double_quote
 from opendm import pseudogeo
@@ -40,6 +40,10 @@ class ODMOrthoPhotoStage(types.ODM_Stage):
                     direct_orthophoto.draw(args, tree, reconstruction, tree.odm_orthophoto_render)
                 os.replace(tree.odm_orthophoto_render, tree.odm_orthophoto_tif)
             else:
+                # The renderer holds the whole orthophoto in memory, and so does the
+                # glTF export with the textures: not both at once on smaller computers
+                if get_total_memory() < 32 * 1024 ** 3:
+                    wait_for_background_task(outputs, 'textured_model_glb')
                 self.render_models(args, tree, reconstruction, resolution)
 
             # Create georeferenced GeoTiff
