@@ -1,17 +1,18 @@
 diff --git a/src/OdmOrthoPhoto.cpp b/src/OdmOrthoPhoto.cpp
-index 565d916..c52b77a 100644
+index 565d916..495b24f 100644
 --- a/src/OdmOrthoPhoto.cpp
 +++ b/src/OdmOrthoPhoto.cpp
-@@ -3,6 +3,8 @@
+@@ -3,6 +3,9 @@
  #include <fstream>
  #include <algorithm>
  #include <cctype>
 +#include <cstdlib>
++#include <deque>
 +#include <future>
  #include <string>
  
  #include "OdmOrthoPhoto.hpp"
-@@ -237,6 +239,7 @@ cv::Mat OdmOrthoPhoto::readTexture(const std::string &filename){
+@@ -237,6 +240,7 @@ cv::Mat OdmOrthoPhoto::readTexture(const std::string &filename){
      if (texture.empty()){
          // Try with GDAL instead
          // this can happen with certain TIFF files (e.g. large 3 band 16bit TIFFs)
@@ -19,7 +20,129 @@ index 565d916..c52b77a 100644
          log_ << "Cannot read " << filename << " with OpenCV, fallback to GDAL...\n";
  
          GDALAllRegister();
-@@ -579,16 +582,13 @@ void OdmOrthoPhoto::createOrthoPhoto()
+@@ -284,6 +288,15 @@ cv::Mat OdmOrthoPhoto::readTexture(const std::string &filename){
+     return texture;
+ }
+ 
++cv::Mat OdmOrthoPhoto::loadTexture(const std::string &filename){
++    cv::Mat texture = readTexture(filename);
++    if (texture.empty()){
++        std::cerr << "Material texture could not be read: " << filename << "\n";
++        exit(1);
++    }
++    return texture;
++}
++
+ void OdmOrthoPhoto::saveTIFF(const std::string &filename, GDALDataType dataType){
+     GDALAllRegister();
+     GDALDriverH hDriver = GDALGetDriverByName( "GTiff" );
+@@ -332,8 +345,7 @@ void OdmOrthoPhoto::saveTIFF(const std::string &filename, GDALDataType dataType)
+     GDALRasterBandH hBand;
+ 
+     // Bands
+-    size_t i = 0;
+-    for (; i < bands.size(); i++){
++    for (size_t i = 0; i < bands.size(); i++){
+         hBand = GDALGetRasterBand( hDstDS, static_cast<int>(i) + 1 );
+ 
+         GDALColorInterp interp = GCI_GrayIndex;
+@@ -345,12 +357,6 @@ void OdmOrthoPhoto::saveTIFF(const std::string &filename, GDALDataType dataType)
+         if (i < bandDescriptions.size()){
+             GDALSetDescription(hBand, bandDescriptions[i].c_str());
+         }
+-
+-        if (GDALRasterIO( hBand, GF_Write, 0, 0, width, height,
+-                    bands[i], width, height, dataType, 0, 0 ) != CE_None){
+-            std::cerr << "Cannot write TIFF to " << filename << std::endl;
+-            exit(1);
+-        }
+     }
+ 
+     // Alpha
+@@ -364,16 +370,33 @@ void OdmOrthoPhoto::saveTIFF(const std::string &filename, GDALDataType dataType)
+         throw OdmOrthoPhotoException("Invalid data type");
+     }
+ 
+-    // Alpha
+-    hBand = GDALGetRasterBand( hDstDS, static_cast<int>(i) + 1 );
+-
+     // Set alpha band
++    hBand = GDALGetRasterBand( hDstDS, static_cast<int>(bands.size()) + 1 );
+     GDALSetRasterColorInterpretation(hBand, GCI_AlphaBand );
+ 
+-    if (GDALRasterIO( hBand, GF_Write, 0, 0, width, height,
+-                alphaBand, width, height, dataType, 0, 0 ) != CE_None){
+-        std::cerr << "Cannot write TIFF (alpha) to " << filename << std::endl;
+-        exit(1);
++    // Write a strip of rows at a time, all bands of it, then flush: the image cache
++    // would otherwise fill up with a second copy of the orthophoto
++    int blockX = 0, blockY = 0;
++    GDALGetBlockSize(hBand, &blockX, &blockY);
++    blockY = std::max(1, blockY);
++    const int stripRows = blockY * std::max(1, 512 / blockY);
++    const size_t rowBytes = static_cast<size_t>(width) * GDALGetDataTypeSizeBytes(dataType);
++
++    for (int y = 0; y < height; y += stripRows){
++        const int rows = std::min(stripRows, height - y);
++
++        for (size_t i = 0; i <= bands.size(); i++){
++            void *data = i < bands.size() ? bands[i] : alphaBand;
++            hBand = GDALGetRasterBand( hDstDS, static_cast<int>(i) + 1 );
++
++            if (GDALRasterIO( hBand, GF_Write, 0, y, width, rows,
++                        static_cast<uint8_t *>(data) + y * rowBytes, width, rows, dataType, 0, 0 ) != CE_None){
++                std::cerr << "Cannot write TIFF to " << filename << std::endl;
++                exit(1);
++            }
++        }
++
++        GDALFlushCache(hDstDS);
+     }
+ 
+     GDALClose( hDstDS );
+@@ -448,7 +471,8 @@ void OdmOrthoPhoto::createOrthoPhoto()
+         log_ << "Mesh file read.\n\n";
+ 
+         if (mesh.materials_idx.size() > 0){
+-            textureDepth = mesh.materials[mesh.materials_idx[0]].depth();
++            auto first = mesh.materialFiles.find(mesh.materials_idx[0]);
++            textureDepth = first == mesh.materialFiles.end() ? cv::Mat().depth() : loadTexture(first->second).depth();
+             log_ << "Texture depth set to " << textureDepth << "\n";
+         }else{
+             log_ << "No materials, strange...\n";
+@@ -520,12 +544,28 @@ void OdmOrthoPhoto::createOrthoPhoto()
+         // The current material texture
+         cv::Mat texture;
+ 
+-        // Iterate over each part of the mesh (one per material).
++        // Materials which have something to draw
++        std::vector<std::string> materials;
+         for (auto &material : mesh.materials_idx){
+-            if (mesh.faces.find(material) == mesh.faces.end() || mesh.materials.find(material) == mesh.materials.end()) continue;
++            if (mesh.faces.find(material) == mesh.faces.end() || mesh.materialFiles.find(material) == mesh.materialFiles.end()) continue;
++            materials.push_back(material);
++        }
++
++        // Holding every texture at once takes several GB on large projects,
++        // so only the one being drawn and the next few (read ahead) are kept
++        const size_t readAhead = 4;
++        std::deque<std::future<cv::Mat> > nextTextures;
++        size_t nextMaterial = 0;
++
++        // Iterate over each part of the mesh (one per material).
++        for (auto &material : materials){
++            while (nextMaterial < materials.size() && nextTextures.size() <= readAhead){
++                nextTextures.push_back(std::async(std::launch::async, &OdmOrthoPhoto::loadTexture, this, mesh.materialFiles[materials[nextMaterial++]]));
++            }
+ 
+             std::vector<Face> faces = mesh.faces[material];
+-            texture = mesh.materials[material];
++            texture = nextTextures.front().get();
++            nextTextures.pop_front();
+ 
+             if (material == mesh.materials_idx[0]){
+                 // The first material determines the bit depth
+@@ -579,16 +619,13 @@ void OdmOrthoPhoto::createOrthoPhoto()
              }
  
              log_ << "Rendering " << material << " ... ";
@@ -43,7 +166,7 @@ index 565d916..c52b77a 100644
              }
  
              log_ << "done\n";
-@@ -704,7 +704,47 @@ Eigen::Transform<double, 3, Eigen::Affine> OdmOrthoPhoto::getROITransform(double
+@@ -704,7 +741,47 @@ Eigen::Transform<double, 3, Eigen::Affine> OdmOrthoPhoto::getROITransform(double
  }
  
  template <typename T>
@@ -92,7 +215,7 @@ index 565d916..c52b77a 100644
  {
      PointXYZ v1 = mesh.vertices[face.v1i];
      PointXYZ v2 = mesh.vertices[face.v2i];
-@@ -714,12 +754,6 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+@@ -714,12 +791,6 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
      Tex2D v2t = mesh.uvs[face.t2i];
      Tex2D v3t = mesh.uvs[face.t3i];
  
@@ -105,7 +228,7 @@ index 565d916..c52b77a 100644
      // Barycentric coordinates of the currently rendered point.
      double l1, l2, l3;
  
-@@ -842,9 +876,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+@@ -842,9 +913,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
          ctmdr = (midC-topC)/(midR-topR);
  
          // The first pixel row for the bottom part of the triangle.
@@ -117,7 +240,7 @@ index 565d916..c52b77a 100644
  
          // Traverse along row from top to middle.
          for(int rq = rqStart; rq < rqEnd; ++rq)
-@@ -895,9 +929,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
+@@ -895,9 +966,9 @@ void OdmOrthoPhoto::drawTexturedTriangle(const cv::Mat &texture, const TextureMe
          double cmb = midC;
  
          // The first pixel row for the bottom part of the triangle.
@@ -129,7 +252,7 @@ index 565d916..c52b77a 100644
  
          // Traverse along row from middle to bottom.
          for(int rq = rqStart; rq < rqEnd; ++rq)
-@@ -1027,10 +1061,42 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
+@@ -1027,10 +1098,25 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
      if (!fin.is_open()) throw OdmOrthoPhotoException("Problem reading mesh file: " + inputFile);
  
      std::string line;
@@ -137,24 +260,7 @@ index 565d916..c52b77a 100644
  
      std::string currentFaceMat = "";
  
-+    // Textures are read in parallel, while the geometry is loaded
 +    std::vector<std::pair<std::string, std::string> > textureFiles; // material, path
-+    std::vector<cv::Mat> textures;
-+    std::future<void> texturesLoaded;
-+
-+    auto loadTextures = [&](){
-+        textures.resize(textureFiles.size());
-+
-+        #pragma omp parallel for schedule(dynamic)
-+        for (int i = 0; i < static_cast<int>(textureFiles.size()); i++){
-+            textures[i] = readTexture(textureFiles[i].second);
-+            if (textures[i].empty()){
-+                #pragma omp critical
-+                std::cerr << "Material texture could not be read: " << textureFiles[i].second << "\n";
-+                exit(1);
-+            }
-+        }
-+    };
 +
 +    // Same as reading with a stream (0 when there's no number)
 +    auto readDouble = [](const char *&str){
@@ -173,7 +279,7 @@ index 565d916..c52b77a 100644
      while(std::getline(fin, line)){
          size_t mtllibPos = line.find("mtllib ");
          if (mtllibPos == 0){
-@@ -1065,17 +1131,8 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
+@@ -1065,17 +1151,8 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
                                  if (mapFname.rfind(".") != std::string::npos){
                                      fs::path matPath = p.parent_path() / mapFname;
  
@@ -192,14 +298,11 @@ index 565d916..c52b77a 100644
                                  }
                              }
                          }
-@@ -1084,20 +1141,22 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
+@@ -1084,20 +1161,19 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
                      mtlFin.close();
                  }
              }
 +
-+            // Wait if there's more than one mtllib line
-+            if (texturesLoaded.valid()) texturesLoaded.get();
-+            texturesLoaded = std::async(std::launch::async, loadTextures);
          }else if (line.find("v ") == 0){
 -            ss.str(line);
 -            ss.seekg(2);
@@ -224,17 +327,16 @@ index 565d916..c52b77a 100644
              mesh.uvs.push_back(uv);
          }else if (line.find("f ") == 0){
              auto tokens = split(line, " ");
-@@ -1141,6 +1200,9 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
+@@ -1141,6 +1217,8 @@ void OdmOrthoPhoto::loadObjFile(std::string inputFile, TextureMesh &mesh)
      }
  
      fin.close();
 +
-+    if (texturesLoaded.valid()) texturesLoaded.get();
-+    for (size_t i = 0; i < textures.size(); i++) mesh.materials[textureFiles[i].first] = textures[i];
++    for (auto &textureFile : textureFiles) mesh.materialFiles[textureFile.first] = textureFile.second;
  }
  
  template <typename T>
-@@ -1156,9 +1218,12 @@ void OdmOrthoPhoto::inpaint(float threshold, int CV_TYPE) {
+@@ -1156,9 +1234,12 @@ void OdmOrthoPhoto::inpaint(float threshold, int CV_TYPE) {
      const int numBlockY = std::max(1, static_cast<int>(std::ceil(static_cast<float>(height - blockSizeY + 1) / static_cast<float>(blockSizeY))));
      log_ << "Edge inpainting\n";
  
@@ -251,10 +353,27 @@ index 565d916..c52b77a 100644
              int endY = std::min(startY + blockSizeY, height);
              if (blockY == numBlockY - 1) endY += height - endY;
 diff --git a/src/OdmOrthoPhoto.hpp b/src/OdmOrthoPhoto.hpp
-index 476e64f..ccdfe88 100644
+index 476e64f..ec40d1f 100644
 --- a/src/OdmOrthoPhoto.hpp
 +++ b/src/OdmOrthoPhoto.hpp
-@@ -125,7 +125,13 @@ private:
+@@ -64,7 +64,7 @@ struct Face{
+ struct TextureMesh{
+     std::vector<PointXYZ> vertices;
+     std::vector<Tex2D> uvs;
+-    std::unordered_map<std::string, cv::Mat> materials;
++    std::unordered_map<std::string, std::string> materialFiles; // texture path, read when drawn
+     std::unordered_map<std::string, std::vector<Face> > faces;
+     std::vector<std::string> materials_idx;
+ };
+@@ -117,6 +117,7 @@ private:
+     
+ 
+     cv::Mat readTexture(const std::string &filename);
++    cv::Mat loadTexture(const std::string &filename); // readTexture, or exit
+     void saveTIFF(const std::string &filename, GDALDataType dataType);
+     
+     /*!
+@@ -125,7 +126,13 @@ private:
        *        Pixel center defined as middle of pixel for triangle rasterisation, and in lower left corner for texture look-up.
        */
      template <typename T>
