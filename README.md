@@ -1,5 +1,10 @@
 ![ODM Logo](https://github.com/OpenDroneMap/ODM/blob/master/odm.png?raw=true)
 
+> **Branches in this fork**
+> - `master`: official ODM, unchanged. Used as the baseline ("Stock ODM") and for pulling in upstream updates.
+> - `ortho-speedups`: ODM-o (ODM Turbo). Official ODM plus our changes: faster processing, lower memory use and Windows fixes.
+> - The other branches were copied over from the official repository when it was forked.
+
 An open source command line toolkit for processing aerial drone imagery. ODM turns simple 2D images into:
 
 - Classified Point Clouds

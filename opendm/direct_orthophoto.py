@@ -164,6 +164,8 @@ def draw(args, tree, reconstruction, output_file):
         '-outputFile', double_quote(output_file),
         '-outputCornerFile', double_quote(tree.odm_orthophoto_corners),
         '-resolution', str(1.0 / (resolution / 100.0)),
+        '-agreement', str(args.orthophoto_direct_agreement),
+        '-wholeObjects', str(int(args.orthophoto_direct_whole_objects)),
         '-utm_east_offset', str(reconstruction.georef.utm_east_offset),
         '-utm_north_offset', str(reconstruction.georef.utm_north_offset),
         '-a_srs', '"%s"' % reconstruction.georef.proj4(),

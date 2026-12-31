@@ -60,6 +60,8 @@ rerun_stages = {
     'orthophoto_compression': 'odm_orthophoto',
     'orthophoto_cutline': 'odm_orthophoto',
     'orthophoto_direct': 'opensfm',
+    'orthophoto_direct_agreement': 'mvs_texturing',
+    'orthophoto_direct_whole_objects': 'mvs_texturing',
     'orthophoto_kmz': 'odm_orthophoto',
     'orthophoto_no_tiled': 'odm_orthophoto',
     'orthophoto_png': 'odm_orthophoto',
@@ -739,6 +741,23 @@ def config(argv=None, parser=None):
             'This can be useful to isolate the areas that have been filled. '
             'Default: '
             '%(default)s')
+
+    parser.add_argument('--orthophoto-direct-agreement',
+            metavar='<float: 0 to 1>',
+            action=StoreValue,
+            type=float,
+            default=0.6,
+            help='With --orthophoto-direct: where the height jumps, such as at the sides of vehicles and buildings, the photo '
+            'taken from most directly above is used, unless at least this share of the photos agree on something else. '
+            'Lower values remove more of what moved during the flight, higher values keep more of it. Default: '
+            '%(default)s')
+
+    parser.add_argument('--orthophoto-direct-whole-objects',
+            action=StoreTrue,
+            nargs=0,
+            default=False,
+            help='With --orthophoto-direct: show things of the size of a vehicle that were there for part of the flight either '
+            'whole or not at all, instead of in pieces. Cars that were only passing through can show up. Default: %(default)s')
 
     parser.add_argument('--orthophoto-resolution',
                         metavar='<float > 0.0>',
