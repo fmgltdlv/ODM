@@ -37,6 +37,8 @@ const float LAMBDA = 0.1f;     // how freely the color correction of a photo can
 const float HIDDEN = 1e-4f;    // quality of a photo that does not see the cell
 const float OUTLIER = 1e-5f;   // quality of a photo that sees something else
 const int MARGIN = 24;         // pixels at the border of the photos that are not used
+const float STEP = 0.5f;       // height difference (m) around a cell that makes the viewing angle matter
+const int SIMILAR = 20;        // largest color difference between photos that show the same thing
 
 // Position in the original photo for some pixels of the undistorted one:
 // every few of them, plus the last one
@@ -80,6 +82,7 @@ struct Candidate {
     float quality = 0;
     int32_t view = -1;
     uint8_t color[3] = {0, 0, 0};
+    uint8_t detail = 0;  // how much the brightness varies inside the cell
     uint8_t outlier : 1, hidden : 1, edge : 1, fill : 1;
     Candidate(): outlier(0), hidden(0), edge(0), fill(0) {}
 };
@@ -225,7 +228,7 @@ inline void sample(const cv::Mat &m, double u, double v, float *out) {
 class Ortho {
     const Surface &surface;
     std::vector<View> &views;
-    double xMin, yMax, gsd;
+    double xMin, yMax, gsd, agreement;
     int width, height, cw, ch;
     std::vector<float> cz, ctop;
     std::vector<uint8_t> has;
@@ -280,11 +283,21 @@ class Ortho {
         const int scale = std::max(1, (int)std::lround(CELL*gsd*v.f/std::max(depth/count, 1e-3)));
         const std::string ext = v.path.size() > 4 ? v.path.substr(v.path.size() - 4) : "";
         const bool jpeg = (ext == ".jpg" || ext == ".JPG" || ext == "jpeg" || ext == "JPEG");
-        const int reduce = jpeg ? (scale >= 8 ? 8 : scale >= 4 ? 4 : scale >= 2 ? 2 : 1) : 1;
-        cv::Mat small;
+        // a few pixels per cell are needed to tell how much it varies
+        const int reduce = jpeg ? (scale >= 4 ? 4 : scale >= 2 ? 2 : 1) : 1;
+        cv::Mat small, deviation;
         {
             cv::Mat image = load(v, reduce);
             cv::resize(image, small, cv::Size(std::max(2, v.width/scale), std::max(2, v.height/scale)), 0, 0, cv::INTER_AREA);
+            cv::Mat grey, squares, mean;
+            cv::cvtColor(image, grey, cv::COLOR_BGR2GRAY);
+            grey.convertTo(grey, CV_32F);
+            cv::multiply(grey, grey, squares);
+            cv::resize(squares, deviation, small.size(), 0, 0, cv::INTER_AREA);
+            cv::resize(grey, mean, small.size(), 0, 0, cv::INTER_AREA);
+            deviation -= mean.mul(mean);
+            cv::max(deviation, 0, deviation);
+            cv::sqrt(deviation, deviation);
         }
         const double sx = (double)small.cols/v.width, sy = (double)small.rows/v.height;
         const double tilt = v.R[8]*v.R[8];
@@ -311,6 +324,9 @@ class Ortho {
                 float color[3];
                 sample(small, (x + 0.5)*sx - 0.5, (y + 0.5)*sy - 0.5, color);
                 for (int k = 0; k < 3; ++k) q.color[k] = (uint8_t)(color[k] + 0.5f);
+                const int sc = std::min(std::max((int)((x + 0.5)*sx), 0), deviation.cols - 1);
+                const int sr = std::min(std::max((int)((y + 0.5)*sy), 0), deviation.rows - 1);
+                q.detail = (uint8_t)std::min(255.f, deviation.at<float>(sr, sc));
                 first = std::min(first, c); last = c;
             }
             if (last < 0) continue;
@@ -403,6 +419,96 @@ class Ortho {
                 if (c.view < 0 || !c.fill) continue;
                 c.fill = 0; c.outlier = 1; c.quality *= OUTLIER;
             }
+        }
+    }
+
+    static int differ(const Candidate &a, const Candidate &b) {
+        int d = 0;
+        for (int k = 0; k < 3; ++k) d = std::max(d, std::abs(a.color[k] - b.color[k]));
+        return d;
+    }
+
+    // Gaussian clamping of the colors, as texrecon does it for the faces of a mesh
+    static void clampColors(Candidate *c, const int *seen, int m) {
+        cv::Vec3d color[CANDIDATES], mean;
+        cv::Matx33d inverse;
+        bool in[CANDIDATES], found = false;
+        for (int a = 0; a < m; ++a) {
+            const Candidate &q = c[seen[a]];
+            color[a] = cv::Vec3d(q.color[0], q.color[1], q.color[2])*(1/255.0);
+            in[a] = true;
+        }
+        for (int i = 0; i < 10; ++i) {
+            int n = 0;
+            mean = cv::Vec3d(0, 0, 0);
+            for (int a = 0; a < m; ++a) if (in[a]) { mean += color[a]; ++n; }
+            if (n < 4) break;
+            mean *= 1.0/n;
+            cv::Matx33d covariance = cv::Matx33d::zeros();
+            for (int a = 0; a < m; ++a) if (in[a]) { const cv::Vec3d d = color[a] - mean; covariance += d*d.t()*(1.0/(n - 1)); }
+            double largest = 0;
+            for (int k = 0; k < 9; ++k) largest = std::max(largest, std::abs(covariance.val[k]));
+            if (largest < 5e-4) break;
+            bool invertible = false;
+            inverse = covariance.inv(cv::DECOMP_LU, &invertible);
+            if (!invertible) break;
+            found = true;
+            for (int a = 0; a < m; ++a) { const cv::Vec3d d = color[a] - mean; in[a] = std::exp(-0.5*d.dot(inverse*d)) >= 6e-3; }
+        }
+        if (found) for (int a = 0; a < m; ++a) if (!in[a] && !c[seen[a]].outlier) { c[seen[a]].quality *= OUTLIER; c[seen[a]].outlier = 1; }
+    }
+
+    // Thin things in the air and steep places, which findOutliers can't tell apart
+    void refine() {
+        const double reach = CELL*gsd*2;
+        #pragma omp parallel for schedule(dynamic, 1024)
+        for (int64_t i = 0; i < (int64_t)has.size(); ++i) {
+            if (!has[i]) continue;
+            Candidate *c = &candidates[i*CANDIDATES];
+            int seen[CANDIDATES], m = 0;
+            for (int j = 0; j < CANDIDATES && c[j].view >= 0; ++j) if (!c[j].hidden) seen[m++] = j;
+            clampColors(c, seen, m);
+            // Busier than the same place in most photos: something thin in front of it, such
+            // as branches, which are not part of the surface model
+            if (m >= 4) {
+                float v[CANDIDATES];
+                for (int a = 0; a < m; ++a) v[a] = c[seen[a]].detail;
+                std::nth_element(v, v + m/4, v + m);
+                const float limit = 1.6f*v[m/4] + 6;
+                for (int a = 0; a < m; ++a) {
+                    Candidate &q = c[seen[a]];
+                    if (q.detail > limit && !q.outlier) { q.quality *= 0.05f; q.edge = 1; }
+                }
+            }
+            // Where the height jumps, photos differ because of the viewing angle, not because
+            // one of them is wrong: take the one from most directly above. Unless most of them
+            // still agree, as then something probably moved
+            const double x = cellX(i%cw), y = cellY(i/cw);
+            float low = std::numeric_limits<float>::max(), high = -low;
+            for (int j = -3; j <= 3; ++j) for (int k = -3; k <= 3; ++k) {
+                const float z = surface.at(x + k*reach/3, y + j*reach/3);
+                low = std::min(low, z); high = std::max(high, z);
+            }
+            if (high - low < STEP) continue;
+            if (m >= 4) {
+                int most = 0;
+                for (int a = 0; a < m; ++a) {
+                    int n = 0;
+                    for (int b = 0; b < m; ++b) n += differ(c[seen[a]], c[seen[b]]) <= SIMILAR;
+                    most = std::max(most, n);
+                }
+                if (most >= agreement*m) continue;
+            }
+            float best = 0;
+            for (int a = 0; a < m; ++a) {
+                Candidate &q = c[seen[a]];
+                const View &v = views[q.view];
+                const double dx = v.C[0] - x, dy = v.C[1] - y, dz = v.C[2] - cz[i];
+                const double cos2 = dz*dz/(dx*dx + dy*dy + dz*dz);
+                q.quality = (float)(cos2*cos2*v.R[8]*v.R[8]); q.outlier = 0; q.edge = 0;
+                best = std::max(best, q.quality);
+            }
+            if (best > 0) for (int a = 0; a < m; ++a) c[seen[a]].quality *= (float)std::pow(c[seen[a]].quality/best, 8);
         }
     }
 
@@ -627,7 +733,8 @@ class Ortho {
     }
 
 public:
-    Ortho(const Surface &s, std::vector<View> &v, double resolution): surface(s), views(v), gsd(1/resolution) {
+    Ortho(const Surface &s, std::vector<View> &v, double resolution, double agree):
+            surface(s), views(v), gsd(1/resolution), agreement(agree) {
         xMin = s.x0; yMax = s.y0;
         width = (int)std::ceil(s.width*s.dx/gsd - 1e-6); height = (int)std::ceil(-s.height*s.dy/gsd - 1e-6);
         cw = (width + CELL - 1)/CELL; ch = (height + CELL - 1)/CELL;
@@ -650,7 +757,7 @@ public:
         for (int i = 0; i < (int)views.size(); ++i) errors.run([&] { look(i, top, locks); });
         errors.check();
         timer("Look at the photos");
-        findOutliers(); choose();
+        findOutliers(); refine(); choose();
         timer("Choose photos");
         level();
         timer("Even out colors");
@@ -711,7 +818,7 @@ public:
 
 int main(int argc, char **argv) {
     std::string views, dsm, out, corners, srs;
-    double resolution = 0, east = 0, north = 0;
+    double resolution = 0, east = 0, north = 0, agreement = 0.6;
     char **options = nullptr;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -723,6 +830,7 @@ int main(int argc, char **argv) {
             else if (a == "-outputFile") out = v;
             else if (a == "-outputCornerFile") corners = v;
             else if (a == "-resolution") resolution = std::stod(v);
+            else if (a == "-agreement") agreement = std::stod(v);
             else if (a == "-utm_east_offset") east = std::stod(v);
             else if (a == "-utm_north_offset") north = std::stod(v);
             else if (a == "-a_srs") srs = v;
@@ -732,13 +840,13 @@ int main(int argc, char **argv) {
         }
         if (views.empty() || dsm.empty() || out.empty() || !(resolution > 0))
             throw std::runtime_error("Usage: direct_orthophoto -views <list> -dsm <file> -outputFile <file> -resolution <pixels/m> "
-                                     "[-outputCornerFile <file>] [-utm_east_offset <m>] [-utm_north_offset <m>] [-a_srs <srs>] [-threads <n>] [-co <NAME=VALUE>]");
+                                     "[-outputCornerFile <file>] [-utm_east_offset <m>] [-utm_north_offset <m>] [-a_srs <srs>] [-agreement <0-1>] [-threads <n>] [-co <NAME=VALUE>]");
         GDALAllRegister();
         cv::setNumThreads(1);  // the photos are already processed in parallel
         omp_set_dynamic(0);
         const Surface surface(dsm);
         std::vector<View> list = readViews(views);
-        Ortho ortho(surface, list, resolution);
+        Ortho ortho(surface, list, resolution, agreement);
         ortho.run();
         ortho.save(out, srs, east, north, options);
         if (!corners.empty()) ortho.corners(corners);

@@ -60,6 +60,7 @@ rerun_stages = {
     'orthophoto_compression': 'odm_orthophoto',
     'orthophoto_cutline': 'odm_orthophoto',
     'orthophoto_direct': 'opensfm',
+    'orthophoto_direct_agreement': 'mvs_texturing',
     'orthophoto_kmz': 'odm_orthophoto',
     'orthophoto_no_tiled': 'odm_orthophoto',
     'orthophoto_png': 'odm_orthophoto',
@@ -738,6 +739,16 @@ def config(argv=None, parser=None):
             'NODATA value (before any hole filling takes place). '
             'This can be useful to isolate the areas that have been filled. '
             'Default: '
+            '%(default)s')
+
+    parser.add_argument('--orthophoto-direct-agreement',
+            metavar='<float: 0 to 1>',
+            action=StoreValue,
+            type=float,
+            default=0.6,
+            help='With --orthophoto-direct: where the height jumps, such as at the sides of vehicles and buildings, the photo '
+            'taken from most directly above is used, unless at least this share of the photos agree on something else. '
+            'Lower values remove more of what moved during the flight, higher values keep more of it. Default: '
             '%(default)s')
 
     parser.add_argument('--orthophoto-resolution',
