@@ -20,6 +20,12 @@ class ODMeshingStage(types.ODM_Stage):
         # define paths and create working directories
         system.mkdir_p(tree.odm_meshing)
 
+        depth = self.params.get('oct_tree')
+        if args.memory_saver and depth > 11:
+            # Each level deeper takes several times the memory
+            log.ODM_WARNING('Memory saver: using mesh octree depth 11 instead of %s' % depth)
+            depth = 11
+
         # The 3D and 2.5D meshes only read the point cloud, so they are built side by side
         tasks = []
 
@@ -29,7 +35,7 @@ class ODMeshingStage(types.ODM_Stage):
 
               mesh.screened_poisson_reconstruction(tree.filtered_point_cloud,
                 tree.odm_mesh,
-                depth=self.params.get('oct_tree'),
+                depth=depth,
                 samples=self.params.get('samples'),
                 maxVertexCount=self.params.get('max_vertex'),
                 pointWeight=self.params.get('point_weight'),
@@ -55,7 +61,7 @@ class ODMeshingStage(types.ODM_Stage):
               mesh.create_25dmesh(tree.filtered_point_cloud, tree.odm_25dmesh,
                     radius_steps,
                     dsm_resolution=dsm_resolution, 
-                    depth=self.params.get('oct_tree'),
+                    depth=depth,
                     maxVertexCount=self.params.get('max_vertex'),
                     samples=self.params.get('samples'),
                     available_cores=args.max_concurrency,
@@ -78,9 +84,20 @@ class ODMeshingStage(types.ODM_Stage):
         elif not args.use_3dmesh:
             tasks.append(mesh_25d)
 
-        if args.memory_saver:
-            # Not side by side: each mesh needs most of the memory
-            for task in tasks:
-                task()
-        else:
-            concurrency.run_side_by_side(tasks)
+        def run_all():
+            if args.memory_saver:
+                # Not side by side: each mesh needs most of the memory
+                for task in tasks:
+                    task()
+            else:
+                concurrency.run_side_by_side(tasks)
+
+        try:
+            run_all()
+        except system.SubprocessException:
+            # A mesh that failed side by side has already been tried again on its own
+            if args.skip_3dmodel or depth <= 11:
+                raise
+            log.ODM_WARNING('Could not build the mesh, will retry with mesh octree depth 11 instead of %s' % depth)
+            depth = 11
+            run_all()

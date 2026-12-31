@@ -945,9 +945,10 @@ def config(argv=None, parser=None):
                     action=StoreTrue,
                     nargs=0,
                     default=False,
-                    help='Build the 3D and 2.5D models one after the other instead of at the same time, and '
-                         'finish the glTF export before the next heavy step. '
-                         'Uses less memory and takes longer. The results are the same. Default: %(default)s')
+                    help='Build the 3D and 2.5D models one after the other instead of at the same time, '
+                         'finish the glTF export before the next heavy step, and limit --mesh-octree-depth to 11. '
+                         'Uses less memory and takes longer. With a higher mesh octree depth the 3D model '
+                         'can lose some fine detail. Default: %(default)s')
 
     parser.add_argument('--merge',
                     metavar='<string>',
