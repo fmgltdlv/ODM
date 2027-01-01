@@ -1203,7 +1203,7 @@ index 08fbc082..1012da86 100644
      if len(track) < min_length:
          return False
 diff --git a/opensfm/undistort.py b/opensfm/undistort.py
-index 12e75906..cfe8e747 100644
+index 12e75906..c63ec0f4 100644
 --- a/opensfm/undistort.py
 +++ b/opensfm/undistort.py
 @@ -2,6 +2,7 @@
@@ -1234,7 +1234,7 @@ index 12e75906..cfe8e747 100644
                  
          if camera_mappings_dict:
              dump_camera_mapping_cache(camera_mappings_dict, os.path.join(data.data_path, "camera_mappings.npz"))
-@@ -201,6 +206,46 @@ def undistort_reconstruction_with_images(
+@@ -201,6 +206,47 @@ def undistort_reconstruction_with_images(
      return undistorted_shots
  
  
@@ -1270,7 +1270,8 @@ index 12e75906..cfe8e747 100644
 +    for k, v in validity.items():
 +        udata.save_undistorted_validity_mask(k, v)
 +
-+    if shared_maps:
++    # udata may choose not to write the masks
++    if shared_maps and udata.undistorted_validity_mask_exists(undistorted_shots[0].id):
 +        path = udata._undistorted_validity_mask_file(undistorted_shots[0].id)
 +        with open(path, "rb") as f:
 +            contents = f.read()
@@ -1281,7 +1282,7 @@ index 12e75906..cfe8e747 100644
  def undistort_image_and_masks(
      arguments: Tuple[pymap.Shot, List[pymap.Shot], DataSetBase, UndistortedDataSet, Optional[ImageFilterType], CameraMappingsType],
  ) -> None:
-@@ -217,7 +262,8 @@ def undistort_image_and_masks(
+@@ -217,7 +263,8 @@ def undistort_image_and_masks(
  
          height, width = image.shape[:2]
          remap = None
@@ -1291,7 +1292,7 @@ index 12e75906..cfe8e747 100644
              remap = {undistorted_shots[0].id: camera_mappings_dict[shot.camera.id]}
          else:
              remap = _compute_camera_remap(shot, undistorted_shots, height, width)
-@@ -225,16 +271,14 @@ def undistort_image_and_masks(
+@@ -225,16 +272,14 @@ def undistort_image_and_masks(
          undistorted = undistort_image(
              shot, undistorted_shots, image, cv2.INTER_AREA, max_size,
              remap=remap,
@@ -1311,7 +1312,7 @@ index 12e75906..cfe8e747 100644
  
      # Undistort mask
      mask = data.load_mask(shot.id)
-@@ -262,6 +306,7 @@ def undistort_image(
+@@ -262,6 +307,7 @@ def undistort_image(
      interpolation: int,
      max_size: int,
      remap: Optional[CameraMappingsType] = None,
@@ -1319,7 +1320,7 @@ index 12e75906..cfe8e747 100644
  ) -> Dict[str, NDArray]:
      """Undistort an image into a set of undistorted ones.
  
-@@ -275,6 +320,8 @@ def undistort_image(
+@@ -275,6 +321,8 @@ def undistort_image(
          max_size: maximum size of the undistorted image.
          remap: optional pre-computed {shot_id: (map1, map2)} from
              _compute_camera_remap to avoid recomputing the mapping.
@@ -1328,7 +1329,7 @@ index 12e75906..cfe8e747 100644
      """
      if original is None:
          return {}
-@@ -290,7 +337,12 @@ def undistort_image(
+@@ -290,7 +338,12 @@ def undistort_image(
              map1, map2 = pygeometry.compute_camera_mapping(
                  shot.camera, new_camera, width, height
              )
