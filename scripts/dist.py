@@ -10,6 +10,7 @@ code-sign, then run the Inno Setup compiler).
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 import urllib.request
 import zipfile
@@ -101,6 +102,11 @@ def main():
         sys.exit("SuperBuild/install not found. Run `pixi run -e gpu build` first.")
     if not os.path.isdir(os.path.join(ROOT, ".pixi", "envs", "gpu-prod")):
         sys.exit(".pixi/envs/gpu-prod not found. Run `pixi install --locked -e gpu-prod` first.")
+
+    # The Python that finds features, with a faster memory manager (opendm/mimalloc.py)
+    runtime = os.path.join(ROOT, ".pixi", "envs", "gpu-prod")
+    subprocess.run([os.path.join(runtime, "python.exe"), os.path.join(ROOT, "scripts", "mimalloc_python.py"),
+                    runtime, os.path.join(ROOT, "SuperBuild", "install", "bin", "mimalloc")], check=True)
 
     os.makedirs(DOWNLOAD, exist_ok=True)
     ensure_vc_redist()
