@@ -12,7 +12,6 @@ from opendm import io
 from opendm import log
 from opendm import system
 from opendm import context
-from opendm import mimalloc
 from opendm import camera
 from opendm import location
 from opendm import reconstruction_json
@@ -34,21 +33,8 @@ class OSFMContext:
     def __init__(self, opensfm_project_path):
         self.opensfm_project_path = opensfm_project_path
     
-    memory_saver = False
-
     def run(self, command):
         osfm_bin = os.path.join(context.opensfm_path, 'bin', 'opensfm')
-
-        if command == 'detect_features' and not self.memory_saver:
-            python = mimalloc.python_for_features(self.opensfm_project_path)
-            if python:
-                try:
-                    system.run('"%s" "%s_main.py" %s "%s"' %
-                               (python, osfm_bin, command, self.opensfm_project_path), env_vars=mimalloc.ENV)
-                    return
-                except system.SubprocessException as e:
-                    log.ODM_WARNING("Finding features with mimalloc failed, trying without: %s" % str(e))
-
         system.run('"%s" %s "%s"' %
                     (osfm_bin, command, self.opensfm_project_path))
 
@@ -157,7 +143,6 @@ class OSFMContext:
         """
         Setup a OpenSfM project
         """
-        self.memory_saver = args.memory_saver
         if rerun and io.dir_exists(self.opensfm_project_path):
             shutil.rmtree(self.opensfm_project_path)
 

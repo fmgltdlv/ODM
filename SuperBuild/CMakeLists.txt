@@ -237,7 +237,3 @@ externalproject_add(fastrasterfilter
                       ${SB_EP_CMAKE_ARGS}
                       ${CONDA_CMAKE_ARGS}
 )
-
-if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    include(${SB_ROOT_DIR}/cmake/mimalloc.cmake)
-endif()
