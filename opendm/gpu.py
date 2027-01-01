@@ -42,7 +42,13 @@ def get_cuda_compute_version(device_id = 0):
         if not os.path.isfile(cuda_lib):
             cuda_lib = "nvcuda.dll"
 
-    nvcuda = ctypes.cdll.LoadLibrary(cuda_lib)
+    try:
+        nvcuda = ctypes.cdll.LoadLibrary(cuda_lib)
+    except OSError:
+        if sys.platform == 'win32':
+            raise
+        # Containers get the driver library only under its versioned name
+        nvcuda = ctypes.cdll.LoadLibrary('libcuda.so.1')
 
     nvcuda.cuInit.argtypes = (ctypes.c_uint32, )
     nvcuda.cuInit.restypes = (ctypes.c_int32)
