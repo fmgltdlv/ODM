@@ -17,15 +17,16 @@ cd odm-o
 Needs Docker Desktop on Windows, or Docker on Linux. An NVIDIA card is optional: the same image works
 with and without one. To use a card, its driver must support CUDA 12, and Docker Desktop must use the
 WSL2 backend (Settings > General). With the Hyper-V backend, Docker cannot reach the card and ODM-o runs
-on the processor. The current image has not been tested on Hyper-V. On Linux, using a card needs the
+on the processor; you also have to [share your folders](#with-hyper-v-share-your-folders-first). On Linux,
+using a card needs the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
 ```powershell
 docker build -f gpu.Dockerfile -t odm-o .
 ```
 
-This compiles everything from source, so it takes a while and needs a lot of memory. If it stops for
-lack of memory, compile fewer files at a time by adding `--build-arg CMAKE_BUILD_PARALLEL_LEVEL=3`.
+This compiles everything from source, so it needs a lot of memory. It took 22 minutes on a 12-thread PC
+and 27 to 29 minutes on a 4-thread one. If it stops for lack of memory, compile fewer files at a time by adding `--build-arg CMAKE_BUILD_PARALLEL_LEVEL=3`.
 
 Without an NVIDIA card, leave out `--gpus all` below. `Dockerfile` builds an image without any card
 support; most people do not need it.
@@ -42,6 +43,14 @@ memory=20GB
 
 Then run `wsl --shutdown` and start Docker Desktop again. With the Hyper-V backend, set the memory in
 Docker Desktop instead: Settings > Resources.
+
+### With Hyper-V, share your folders first
+
+With the Hyper-V backend, Docker can only open Windows folders that are shared with it. The first time a
+command uses a new folder, Docker Desktop asks whether to share it, and the command waits without any
+message until that is answered. To avoid this, add the folders in Settings > Resources > File sharing
+before starting: the photos, the results folder, and this repository (WebODM needs it). WSL2 does not
+need this.
 
 ### When a job runs out of memory
 
@@ -219,6 +228,7 @@ own name and app ID, so it sits beside an official ODM installation without repl
 | `bad interpreter` or `\r: command not found` when building or starting the image | Line endings were converted when cloning. Clone again with `-c core.autocrlf=false` |
 | The image build is killed or runs out of memory | Add `--build-arg CMAKE_BUILD_PARALLEL_LEVEL=3` |
 | A Docker error about the `nvidia` driver or `--gpus` | Docker cannot reach a card. Leave out `--gpus all`, or `-f docker-compose.gpu.yml` for WebODM |
+| With Hyper-V, a command using `-v` or `docker compose` hangs without a message | Docker is waiting for a folder to be shared. See [With Hyper-V, share your folders first](#with-hyper-v-share-your-folders-first) |
 | A job stops with exit code 137 or `Killed` | See [When a job runs out of memory](#when-a-job-runs-out-of-memory) |
 | The card is not used | Check `docker run --rm --gpus all --entrypoint nvidia-smi odm-o`. Feature detection also needs `--feature-type sift`. `--no-gpu` turns the card off |
 | The app or WebODM cannot find the image | It has to be named `odm-o` |
