@@ -72,6 +72,23 @@ The tests used drone photos with RTK positions. These options go after `site1`:
 `--feature-type sift` is what lets feature detection use the card. Set `--max-concurrency` to the
 number of processor cores.
 
+## The ODM-o app (Windows)
+
+A small window for people who would rather not type commands: drop photos in, press Start, and the
+maps appear in the project folder. It needs Docker Desktop and the `odm-o` image built above.
+
+Double-click `tools\odm-o-app\ODM-o.cmd`.
+
+- Drop photos or a folder of photos onto the window. A `.geojson` dropped with them is used as the
+  boundary, and a `gcp_list.txt` as ground control.
+- Each project is a folder holding `images` and `results`. Set where projects are stored under
+  Settings.
+- Processing uses temporary Docker storage, so it is not slowed by reading a Windows folder.
+- One project runs at a time. Closing the window does not stop it; open the app again to collect the
+  results.
+- Settings start with the options used in the speed tests. Untick "RTK drone" for photos without RTK
+  positions.
+
 ## Windows build, without Docker
 
 Needs:
@@ -116,5 +133,5 @@ pixi install -e gpu-prod --frozen
 pixi run -e gpu --frozen dist
 ```
 
-The installer is written to `dist\`. This step comes from official ODM and has **not** been tested
-with ODM-o yet.
+The installer is written to `dist\` as `ODM-o_Setup_<version>.exe`. It installs to `C:\ODM-o` with its
+own name and app ID, so it sits beside an official ODM installation without replacing it.

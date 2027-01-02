@@ -22,35 +22,36 @@ If you would rather not type commands in a shell and are looking for a friendly 
 
 ## Quickstart
 
-The easiest way to run ODM is via docker. To install docker, see [docs.docker.com](https://docs.docker.com). Once you have docker installed and [working](https://docs.docker.com/get-started/#test-docker-installation), you can get ODM by running from a Command Prompt / Terminal:
+ODM-o is built from this branch. The `opendronemap/odm` images and the official Windows installer
+are Stock ODM, not ODM-o. Full steps are in [docs/build-odm-o.md](docs/build-odm-o.md).
+
+With [Docker](https://docs.docker.com) installed, build the image once. Turn off line ending
+conversion when cloning, or the image will not start on Windows:
 
 ```bash
-docker pull opendronemap/odm
+git clone -c core.autocrlf=false -b ortho-speedups https://github.com/fmgltdlv/ODM.git odm-o
+cd odm-o
+docker build -f gpu.Dockerfile -t odm-o .   # without an NVIDIA card: -f Dockerfile
 ```
 
-Run ODM by placing some images (JPEGs, TIFFs or DNGs) in a folder named “images” (for example `C:\Users\youruser\datasets\project\images` or `/home/youruser/datasets/project/images`) and simply run from a Command Prompt / Terminal:
+Put your images (JPEGs, TIFFs or DNGs) in a folder named "images" inside a project folder, for
+example `/home/youruser/datasets/project/images`, and run:
 
 ```bash
-# Windows
-docker run -ti --rm -v c:/Users/youruser/datasets:/datasets opendronemap/odm --project-path /datasets project
+docker run -ti --rm --gpus all -v /home/youruser/datasets:/datasets odm-o --project-path /datasets project
 ```
 
-```bash
-# Mac/Linux
-docker run -ti --rm -v /home/youruser/datasets:/datasets opendronemap/odm --project-path /datasets project
-```
+Leave out `--gpus all` without an NVIDIA card. On Windows, copy the photos into a Docker volume
+first, because reading a Windows folder from Docker is much slower:
+[how to](docs/build-odm-o.md#keep-projects-inside-docker).
 
-You can pass [additional parameters](https://docs.opendronemap.org/arguments/) by appending them to the command:
+You can pass [additional parameters](https://docs.opendronemap.org/arguments/) by appending them to
+the command. For example, to generate a DSM and set the orthophoto resolution:
+`--dsm --orthophoto-resolution 2`. The options used in the ODM-o speed tests are listed in
+[the build instructions](docs/build-odm-o.md#options-used-in-the-speed-tests).
 
-```bash
-docker run -ti --rm -v /datasets:/datasets opendronemap/odm --project-path /datasets project [--additional --parameters --here]
-```
-
-For example, to generate a DSM (`--dsm`) and increase the orthophoto resolution (`--orthophoto-resolution 2`) :
-
-```bash
-docker run -ti --rm -v /datasets:/datasets opendronemap/odm --project-path /datasets project --dsm --orthophoto-resolution 2
-```
+On Windows there is also a small app: double-click `tools\odm-o-app\ODM-o.cmd`, drop in photos and
+press Start. See [the ODM-o app](docs/build-odm-o.md#the-odm-o-app-windows).
 
 ## Viewing Results
 
@@ -93,7 +94,12 @@ We have a vibrant [community forum](https://community.opendronemap.org/). You ca
 
 ## Windows Setup
 
-ODM can be installed natively on Windows. Just download the latest setup from the [releases](https://github.com/OpenDroneMap/ODM/releases) page. After opening the ODM Console you can process datasets by typing:
+ODM-o can run on Windows without Docker. No ready-made download is provided: build it from source,
+and make an installer from that build if you want one. See
+[the Windows build steps](docs/build-odm-o.md#windows-build-without-docker).
+
+The installer puts ODM-o in `C:\ODM-o`, separate from an official ODM installation. After opening
+the ODM-o Console you can process datasets by typing:
 
 ```bash
 run C:\Users\youruser\datasets\project  [--additional --parameters --here]
@@ -101,45 +107,25 @@ run C:\Users\youruser\datasets\project  [--additional --parameters --here]
 
 ## GPU Acceleration
 
-ODM has support for doing SIFT feature extraction on a GPU, which is about 2x faster than the CPU on a typical consumer laptop. To use this feature, you need to use the `opendronemap/odm:gpu` docker image instead of `opendronemap/odm` and you need to pass the `--gpus all` flag:
+With an NVIDIA card (CUDA 12 capable), ODM-o uses it for feature detection, matching, undistortion,
+the point visibility check, depth maps and point filtering. Meshing, texturing and the orthophoto
+run on the processor. On a 729 photo site, on a 4 core PC with a GTX 1050 Ti (4 GB), a job took
+59:14 with the card and 1:54:40 without it (one run each). Maps made with the card sat about 6 cm
+higher against surveyed points, with the same horizontal accuracy.
+
+- Docker: build from `gpu.Dockerfile` and pass `--gpus all`.
+- Windows: build with the `gpu` environment.
+- Feature detection uses the card only with `--feature-type sift`.
+- `--no-gpu` turns the card off.
+
+When the card is used for feature detection, the output includes
+`Using GPU for extracting SIFT features`.
+
+To check that Docker can see the card:
 
 ```bash
-docker run -ti --rm -v c:/Users/youruser/datasets:/datasets --gpus all opendronemap/odm:gpu --project-path /datasets project --feature-type sift
+docker run --rm --gpus all --entrypoint nvidia-smi odm-o
 ```
-
-> **Note:** `opendronemap/odm:gpu` is the latest GPU release. To pin a release, use `opendronemap/odm:<version>-gpu` (for example `opendronemap/odm:3.6.1-gpu`); for the latest development build, use `opendronemap/odm:edge-gpu`.
-
-When you run ODM, if the GPU is recognized, in the first few lines of output you should see:
-
-```
-[INFO]    Writing exif overrides
-[INFO]    Maximum photo dimensions: 4000px
-[INFO]    Found GPU device: Intel(R) OpenCL HD Graphics
-[INFO]    Using GPU for extracting SIFT features
-```
-
-The SIFT GPU implementation is CUDA-based, so should work with most NVIDIA graphics cards of the GTX 9xx Generation or newer.
-
-If you have an NVIDIA card, you can test that docker is recognizing the GPU by running:
-
-```bash
-docker run --rm --gpus all nvidia/cuda:10.0-base nvidia-smi
-```
-
-If you see an output that looks like this:
-
-```
-Fri Jul 24 18:51:55 2020
-+-----------------------------------------------------------------------------+
-| NVIDIA-SMI 440.82       Driver Version: 440.82       CUDA Version: 10.2     |
-|-------------------------------+----------------------+----------------------+
-| GPU  Name        Persistence-M| Bus-Id        Disp.A | Volatile Uncorr. ECC |
-| Fan  Temp  Perf  Pwr:Usage/Cap|         Memory-Usage | GPU-Util  Compute M. |
-```
-
-You're in good shape!
-
-See https://github.com/NVIDIA/nvidia-docker and https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html#docker for information on docker/NVIDIA setup.
 
 ## Video Support
 
