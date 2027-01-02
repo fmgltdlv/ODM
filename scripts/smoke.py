@@ -15,10 +15,15 @@ def check_openmvs_loads():
     # aborts before the banner prints. Windows resolves DLLs via PATH instead.
     if sys.platform == "win32":
         return
+    from opendm.system import no_driver_path
+
+    env = os.environ.copy()
+    if no_driver_path():
+        env["LD_LIBRARY_PATH"] = ":".join(p for p in (env.get("LD_LIBRARY_PATH"), no_driver_path()) if p)
     bin_dir = os.path.join(ROOT, "SuperBuild", "install", "bin")
-    for name in ("DensifyPointCloud", "ReconstructMesh"):
+    for name in ("DensifyPointCloud", "ReconstructMesh", "RefineMesh"):
         proc = subprocess.run(
-            [os.path.join(bin_dir, name), "--help"], capture_output=True, text=True,
+            [os.path.join(bin_dir, name), "--help"], capture_output=True, text=True, env=env,
         )
         if "OpenMVS" not in proc.stdout:
             sys.exit("smoke failed: %s did not load" % name)

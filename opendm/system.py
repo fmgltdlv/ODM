@@ -1,3 +1,5 @@
+import ctypes
+import functools
 import os
 import errno
 import json
@@ -66,6 +68,21 @@ def sighandler(signum, frame):
 signal.signal(signal.SIGINT, sighandler)
 signal.signal(signal.SIGTERM, sighandler)
 
+@functools.lru_cache(maxsize=None)
+def no_driver_path():
+    """
+    Linux programs built with CUDA do not start without the NVIDIA driver library.
+    :return the folder of a stand-in for it, or None if there is a real one (or no stand-in)
+    """
+    path = os.path.join(context.superbuild_path, 'install', 'lib', 'no_driver')
+    if not sys.platform.startswith('linux') or not os.path.isdir(path):
+        return None
+    try:
+        ctypes.CDLL('libcuda.so.1')
+        return None
+    except OSError:
+        return path
+
 def run(cmd, env_paths=[context.superbuild_bin_path], env_vars={}, packages_paths=context.python_packages_paths, quiet=False):
     """Run a system command"""
     global running_subprocesses
@@ -89,6 +106,9 @@ def run(cmd, env_paths=[context.superbuild_bin_path], env_vars={}, packages_path
             # Lets programs built with CUDA start on computers without its driver
             env["PATH"] += sep + os.path.join(context.superbuild_bin_path, 'nvcuda_dummy')
     
+    if no_driver_path() is not None:
+        env["LD_LIBRARY_PATH"] = sep.join(p for p in (env.get("LD_LIBRARY_PATH"), no_driver_path()) if p)
+
     if len(packages_paths) > 0:
         env["PYTHONPATH"] = env.get("PYTHONPATH", "") + sep + sep.join(packages_paths) 
     if sys.platform == 'darwin':

@@ -22,3 +22,11 @@ endforeach()
 foreach(name visibility knn)
   target_compile_options(odm_gpu_${name} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>)
 endforeach()
+
+if(UNIX AND NOT APPLE)
+  # Lets OpenMVS start on computers without the NVIDIA driver. In a folder of its
+  # own, so that it is never found before the real library.
+  add_library(no_driver SHARED no_driver.cpp)
+  set_target_properties(no_driver PROPERTIES OUTPUT_NAME cuda SOVERSION 1)
+  install(TARGETS no_driver LIBRARY DESTINATION lib/no_driver)
+endif()

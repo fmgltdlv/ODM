@@ -57,11 +57,8 @@ COPY --from=builder /code/.pixi/envs/gpu-prod .pixi/envs/gpu-prod
 COPY --from=builder /code/scripts/pixi-shell-hook scripts/pixi-shell-hook
 COPY --from=builder /odm-runtime/ ./
 
-# We use the nvidia/cuda image here so we can run the smoke test on a machine
-# without a GPU. This doesn't affect the final image size.
-RUN --mount=type=bind,from=nvidia/cuda:12.9.1-base-ubuntu24.04,source=/usr/local/cuda/compat,target=/usr/local/cuda/compat \
-    chmod +x scripts/docker-entrypoint.sh run.py \
-    && LD_LIBRARY_PATH=/usr/local/cuda/compat \
-       bash scripts/docker-entrypoint.sh python3 scripts/smoke.py
+# There is no NVIDIA driver here, so this also checks that the image works without one
+RUN chmod +x scripts/docker-entrypoint.sh run.py \
+    && bash scripts/docker-entrypoint.sh python3 scripts/smoke.py
 
 ENTRYPOINT ["/code/scripts/docker-entrypoint.sh"]
