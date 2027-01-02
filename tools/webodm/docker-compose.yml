@@ -1,0 +1,70 @@
+# WebODM (browser interface) with ODM-o doing the processing.
+# See "WebODM with ODM-o" in docs/build-odm-o.md.
+name: odm-o-webodm
+
+x-webodm: &webodm
+  image: webodm/webodm_webapp
+  environment: &env
+    WO_BROKER: redis://broker
+    WO_DEBUG: "NO"
+    WO_DEV: "NO"
+    WO_HOST: ${WO_HOST:-localhost}
+    WO_PORT: ${WO_PORT:-8000}
+    WO_DEFAULT_NODES: "0"
+    WEB_CONCURRENCY: ${WEB_CONCURRENCY:-4}
+    # Shared by both WebODM containers
+    WO_SECRET_KEY: ${WO_SECRET_KEY:?Create the .env file first, see docs/build-odm-o.md}
+  volumes:
+    - media:/webodm/app/media
+  restart: unless-stopped
+
+services:
+  db:
+    image: webodm/webodm_db:18
+    volumes:
+      - db:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  broker:
+    image: valkey/valkey:9.1-alpine
+    command: valkey-server --loglevel warning
+    restart: unless-stopped
+
+  webapp:
+    <<: *webodm
+    entrypoint: /bin/bash -c "service cron start && chmod +x /webodm/*.sh && /webodm/wait-for-postgres.sh db /webodm/wait-for-it.sh -t 0 broker:6379 -- /webodm/start.sh"
+    ports:
+      # Only this computer can open it, unless WO_BIND is 0.0.0.0
+      - "${WO_BIND:-127.0.0.1}:${WO_PORT:-8000}:8000"
+    depends_on: [db, broker]
+
+  worker:
+    <<: *webodm
+    entrypoint: /bin/bash -c "/webodm/wait-for-postgres.sh db /webodm/wait-for-it.sh -t 0 broker:6379 -- /webodm/wait-for-it.sh -t 0 webapp:8000 -- /webodm/worker.sh start"
+    depends_on: [db, broker, webapp]
+
+  node:
+    image: ${NODE_IMAGE:-odm-o-node}
+    build:
+      context: .
+      dockerfile: nodeodm.Dockerfile
+      args:
+        BASE: ${ODM_IMAGE:-odm-o}
+    # Photos and results of running jobs, kept inside Docker for speed
+    volumes:
+      - node:/var/www/data
+    restart: unless-stopped
+
+  # Adds the ODM-o node and the speed test options to WebODM, then stops
+  setup:
+    <<: *webodm
+    restart: on-failure
+    entrypoint: /bin/bash -c "/webodm/wait-for-it.sh -t 0 webapp:8000 -- /webodm/wait-for-it.sh -t 0 node:3000 -- python manage.py shell < /setup.py"
+    volumes:
+      - ./setup.py:/setup.py:ro
+    depends_on: [webapp, node]
+
+volumes:
+  db:
+  media:
+  node:

@@ -80,9 +80,6 @@ function Test-Card {
     $LASTEXITCODE -eq 0
 }
 
-# The card image needs the driver's libraries even with --no-gpu, so a card is passed in whenever there is one.
-function Test-CardImage { "$(docker image inspect -f '{{json .Config.Env}}' $script:cfg.image 2>$null)" -match 'NVIDIA_' }
-
 function Get-OdmOptions($name) {
     $cpus = docker info --format '{{.NCPU}}' 2>$null
     $o = @('--feature-type', 'sift', '--feature-quality', 'high', '--min-num-features', '13000', '--matcher-type', 'flann',
@@ -100,9 +97,6 @@ function Start-Run($name) {
     $problem = Test-Docker
     if ($problem) { return $problem }
     if (@(Get-Photos $name).Count -lt 3) { return 'Add at least 3 photos first.' }
-    if ((Test-CardImage) -and -not (Test-Card)) {
-        return "This image needs an NVIDIA card, and Docker cannot find one. Build the image without card support (docker build -f Dockerfile -t odm-o .)."
-    }
     $id = Get-Id $name
     Remove-Run $id
     docker volume create $id | Out-Null
@@ -141,8 +135,8 @@ function Step-Run($name) {
     elseif ($in) {
         if ($in.running) { return }
         if ($in.exit -ne 0) { Remove-Run $id; Set-State $name 'Failed' 'Could not copy the photos into Docker.'; return }
-        $card = @(); if (Test-Card) { $card = @('--gpus', 'all') }
-        $odm = @(Get-OdmOptions $name); if (-not $card -or -not $script:cfg.useCard) { $odm += '--no-gpu' }
+        $card = @(); if ($script:cfg.useCard -and (Test-Card)) { $card = @('--gpus', 'all') }
+        $odm = @(Get-OdmOptions $name); if (-not $card) { $odm += '--no-gpu' }
         docker run -d --name $id @card -v "${id}:/datasets" $script:cfg.image --project-path /datasets p @odm | Out-Null
         if ($LASTEXITCODE -ne 0) { Remove-Run $id; Set-State $name 'Failed' 'Docker could not start processing.'; return }
         Set-State $name 'Running' 'Processing: starting'

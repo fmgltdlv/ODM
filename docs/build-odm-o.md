@@ -14,14 +14,15 @@ cd odm-o
 
 ## Docker (recommended)
 
-Needs Docker Desktop with the WSL2 backend. An NVIDIA card is optional; the GPU image needs a
-CUDA 12 capable driver.
+Needs Docker Desktop with the WSL2 backend. An NVIDIA card is optional: the same image works
+with and without one. To use a card, its driver must support CUDA 12.
 
 ```powershell
 docker build -f gpu.Dockerfile -t odm-o .
 ```
 
-Without an NVIDIA card, build `-f Dockerfile` instead and leave out `--gpus all` below.
+Without an NVIDIA card, leave out `--gpus all` below. `Dockerfile` builds an image without any card
+support; most people do not need it.
 
 ### Give Docker enough memory
 
@@ -88,6 +89,44 @@ Double-click `tools\odm-o-app\ODM-o.cmd`.
   results.
 - Settings start with the options used in the speed tests. Untick "RTK drone" for photos without RTK
   positions.
+
+## WebODM with ODM-o
+
+[WebODM](https://github.com/OpenDroneMap/WebODM) is OpenDroneMap's browser interface: upload photos,
+watch progress, view and download the maps. Use it when several people share one computer for
+processing. The files in `tools/webodm` start it with ODM-o doing the work, through
+[NodeODM](https://github.com/OpenDroneMap/NodeODM). It needs Docker and the `odm-o` image built above.
+
+From the code folder, go to the WebODM files:
+
+```powershell
+cd tools/webodm
+```
+
+Create the settings file, once. Keep it private and do not add it to the repository:
+
+```powershell
+"WO_SECRET_KEY=$([guid]::NewGuid().ToString('N'))$([guid]::NewGuid().ToString('N'))" | Out-File -Encoding ascii .env
+```
+
+Start it. The first start downloads about 3 GB:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+```
+
+Without an NVIDIA card, leave out `-f docker-compose.gpu.yml`.
+
+Open http://localhost:8000 and create the administrator account. When adding photos, pick the
+**ODM-o** node. The preset **ODM-o fast map (RTK)** holds the speed test options; it is for photos with
+RTK positions.
+
+- **Other computers:** only this computer can open WebODM at first. Create the administrator account,
+  then add `WO_BIND=0.0.0.0` and `WO_HOST=` with this computer's name or address to `.env`, and run
+  the start command again. The connection is not encrypted, so use it on a trusted network only.
+- **Stop:** `docker compose down`. Projects are kept. Adding `-v` deletes every project and account.
+- **After rebuilding `odm-o`:** run the start command again so that the node uses the new image.
+- **Storage:** projects stay inside Docker's own storage. NodeODM removes its copy of a job after two days.
 
 ## Windows build, without Docker
 

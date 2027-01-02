@@ -31,7 +31,7 @@ conversion when cloning, or the image will not start on Windows:
 ```bash
 git clone -c core.autocrlf=false -b ortho-speedups https://github.com/fmgltdlv/ODM.git odm-o
 cd odm-o
-docker build -f gpu.Dockerfile -t odm-o .   # without an NVIDIA card: -f Dockerfile
+docker build -f gpu.Dockerfile -t odm-o .
 ```
 
 Put your images (JPEGs, TIFFs or DNGs) in a folder named "images" inside a project folder, for
@@ -41,7 +41,7 @@ example `/home/youruser/datasets/project/images`, and run:
 docker run -ti --rm --gpus all -v /home/youruser/datasets:/datasets odm-o --project-path /datasets project
 ```
 
-Leave out `--gpus all` without an NVIDIA card. On Windows, copy the photos into a Docker volume
+The same image works with and without an NVIDIA card. Leave out `--gpus all` without one. On Windows, copy the photos into a Docker volume
 first, because reading a Windows folder from Docker is much slower:
 [how to](docs/build-odm-o.md#keep-projects-inside-docker).
 
@@ -82,7 +82,9 @@ You can use the following free and open source software to open the files genera
 
 ## API
 
-ODM can be made accessible from a network via [NodeODM](https://github.com/OpenDroneMap/NodeODM).
+ODM can be made accessible from a network via [NodeODM](https://github.com/OpenDroneMap/NodeODM). To use ODM-o
+from a browser with WebODM and NodeODM, see
+[WebODM with ODM-o](docs/build-odm-o.md#webodm-with-odm-o).
 
 ## Documentation
 
