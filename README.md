@@ -16,9 +16,9 @@ An open source command line toolkit for processing aerial drone imagery. ODM tur
 
 ![images-diag](https://user-images.githubusercontent.com/1174901/96644651-5b205600-12f7-11eb-827b-8f4a3a6f3b21.png)
 
-The application is available for Windows, Mac and Linux and it works from the command line, making it ideal for power users, scripts and for integration with other software.
+ODM-o works from the command line, in Docker or directly on Windows. It has to be built first; there is no ready-made download. It has not been tested on a Mac.
 
-If you would rather not type commands in a shell and are looking for a friendly user interface, check out [OpenDroneMap Desktop](https://opendronemap.org/download).
+If you would rather not type commands, use [the ODM-o app](docs/build-odm-o.md#the-odm-o-app-windows) on Windows or [WebODM with ODM-o](docs/build-odm-o.md#webodm-with-odm-o) in a browser. [OpenDroneMap Desktop](https://opendronemap.org/download) is a separate official program that does not include the changes in ODM-o.
 
 ## Quickstart
 
@@ -52,6 +52,19 @@ the command. For example, to generate a DSM and set the orthophoto resolution:
 
 On Windows there is also a small app: double-click `tools\odm-o-app\ODM-o.cmd`, drop in photos and
 press Start. See [the ODM-o app](docs/build-odm-o.md#the-odm-o-app-windows).
+
+### Start while photos are uploading
+
+ODM-o can find the features of photos while the rest are still uploading, so less is left to do
+afterward. Start this when the upload starts, with the same options the job will use:
+
+```bash
+docker run --rm -v /home/youruser/datasets:/datasets odm-o python3 /code/scripts/early_features.py --project-path /datasets project
+```
+
+It watches the project's `images` folder and stops when the job starts. Photos must not be resized or
+changed after they arrive. It runs on the processor only: on a PC with an NVIDIA card, leave out
+`--feature-type sift`, or the job will not use the early results. WebODM does not start it on its own.
 
 ## Viewing Results
 
@@ -173,22 +186,16 @@ GPU builds use the `gpu` environment: `pixi install -e gpu && pixi run -e gpu bu
 
 ### Build Docker images from source
 
-CPU image (matches CI):
+To build the ODM-o image, with or without an NVIDIA card in the PC:
 
 ```bash
-pixi run docker-build
+pixi run docker-build -- --gpu -t odm-o
 ```
 
-GPU image:
-
-```bash
-pixi run docker-build -- --gpu
-```
-
-These stamp the image with the OCI labels (revision, version, created) and tag
-it `opendronemap/odm:edge` (`:edge-gpu`) on master, or `opendronemap/odm:<branch>`
-off master. Pass a custom tag or extra `docker build` flags after `--`, e.g.
-`pixi run docker-build -- -t my_odm_image --no-cache`.
+This is the same image as in the [Quickstart](#quickstart), with labels for the revision, version and
+build date. Keep `-t odm-o`: the ODM-o app and the WebODM files look for that name, and without it the
+script uses an official-style `opendronemap/odm` name. Extra `docker build` flags can follow, such as
+`--no-cache`. Leaving out `--gpu` builds an image without card support.
 
 If you have questions, join the developer's chat at https://community.opendronemap.org/c/developers-chat/21
 
