@@ -31,7 +31,7 @@ class TestEarlyFeatures(unittest.TestCase):
         blocks = rng.integers(0, 255, (30, 40, 3), dtype=np.uint8)
         Image.fromarray(blocks).resize((640, 480), Image.BICUBIC).save(self.photo(i))
 
-    def make_task(self, min_num_features=500):
+    def make_task(self, min_num_features=500, extra=""):
         osfm = os.path.join(self.project, "opensfm")
         shutil.rmtree(osfm, ignore_errors=True)
         os.makedirs(os.path.join(osfm, "exif"))
@@ -40,7 +40,7 @@ class TestEarlyFeatures(unittest.TestCase):
             f.write("\n".join(photos))
         with open(os.path.join(osfm, "config.yaml"), "w") as f:
             f.write("use_exif_size: no\nfeature_process_size: 640\nfeature_min_frames: %s\nprocesses: 1\n"
-                    "matcher_type: FLANN\nsift_peak_threshold: 0.066\nfeature_type: SIFT\nbundle_use_gps: no\n" % min_num_features)
+                    "matcher_type: FLANN\nsift_peak_threshold: 0.066\nfeature_type: SIFT\nbundle_use_gps: no\n%s" % (min_num_features, extra))
         with open(os.path.join(osfm, "camera_models.json"), "w") as f:
             f.write(json.dumps({"c": {"projection_type": "brown", "width": 640, "height": 480, "focal_x": 0.8, "focal_y": 0.8,
                                       "c_x": 0, "c_y": 0, "k1": 0, "k2": 0, "p1": 0, "p2": 0, "k3": 0}}))
@@ -57,6 +57,11 @@ class TestEarlyFeatures(unittest.TestCase):
         osfm = self.make_task()
         self.assertEqual(use_early_features(osfm), 3)
         self.assertTrue(DataSet(osfm).load_features("0.jpg").points.shape[0] > 0)
+
+    def test_gpu_matching_and_undistortion(self):
+        self.extract()
+        osfm = self.make_task(extra="matching_use_gpu: yes\nundistort_use_gpu: yes\n")
+        self.assertEqual(use_early_features(osfm), 3)
 
     def test_replaced_photo(self):
         self.extract()

@@ -32,7 +32,7 @@ UNRELATED_SETTINGS = [
     'undistorted_image_max_size', 'bundle_outlier_filtering_type', 'align_orientation_prior',
     'triangulation_type', 'retriangulation_ratio', 'use_altitude_tag', 'align_method',
     'bundle_interval', 'bundle_new_points_ratio', 'local_bundle_radius', 'bundle_use_gcp',
-    'bundle_use_gps', 'bundle_compensate_gps_bias',
+    'bundle_use_gps', 'bundle_compensate_gps_bias', 'matching_use_gpu', 'undistort_use_gpu',
 ]
 
 
