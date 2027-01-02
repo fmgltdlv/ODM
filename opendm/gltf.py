@@ -197,6 +197,19 @@ def paddedBuffer(buf, boundary):
     pad = boundary - r
     return buf + b'\x00' * pad
 
+def export_glb(input_obj, output_glb, **kwargs):
+    """
+    Same as obj2glb, but the output only exists once it is complete
+    """
+    partial_glb = io.related_file_path(output_glb, postfix="_partial")
+    try:
+        obj2glb(input_obj, partial_glb, **kwargs)
+        os.replace(partial_glb, output_glb)
+    finally:
+        if os.path.isfile(partial_glb):
+            os.remove(partial_glb)
+
+
 def obj2glb(input_obj, output_glb, rtc=(None, None), draco_compression=True, _info=print):
     _info("Converting %s --> %s" % (input_obj, output_glb))
     obj = load_obj(input_obj, _info=_info)

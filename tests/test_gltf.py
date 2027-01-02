@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 import numpy as np
 import rasterio
 from opendm import gltf
@@ -51,6 +52,24 @@ class TestGltf(unittest.TestCase):
             self.assertEqual(list(obj['materials']), ['mat0', 'mat1'])
             for m in obj['materials'].values():
                 self.assertEqual(m[:3], b"\xff\xd8\xff")
+
+    def test_export_is_all_or_nothing(self):
+        glb = os.path.join(self.dir, "m.glb")
+        with self.assertRaises(Exception):
+            gltf.export_glb(self.write("usemtl other\nf 1/1 2/2 3/3\n"), glb, _info=lambda s: None)
+        self.assertFalse(os.path.exists(glb))
+
+        def stop(path, output, **kwargs):
+            with open(output, "wb") as f:
+                f.write(b"half")
+            raise RuntimeError("stopped")
+
+        with mock.patch.object(gltf, "obj2glb", stop), self.assertRaises(RuntimeError):
+            gltf.export_glb("m.obj", glb)
+        self.assertEqual([f for f in os.listdir(self.dir) if f.endswith(".glb")], [])
+
+        gltf.export_glb(self.write("usemtl mat0\nf 1/1 2/2 3/3\n"), glb, draco_compression=False, _info=lambda s: None)
+        self.assertEqual([f for f in os.listdir(self.dir) if f.endswith(".glb")], ["m.glb"])
 
     def test_missing_material(self):
         with self.assertRaises(Exception):

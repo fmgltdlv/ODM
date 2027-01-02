@@ -11,7 +11,7 @@ from opendm import direct_orthophoto
 from opendm.multispectral import get_primary_band_name
 from opendm.photo import find_largest_photo_dim
 from opendm.objpacker import obj_pack
-from opendm.gltf import obj2glb
+from opendm.gltf import export_glb
 from stages.odm_georeferencing import can_export_early, early_export_path, export_point_cloud
 
 class ODMMvsTexStage(types.ODM_Stage):
@@ -80,6 +80,15 @@ class ODMMvsTexStage(types.ODM_Stage):
 
             odm_textured_model_obj = os.path.join(r['out_dir'], tree.odm_textured_model_obj)
             unaligned_obj = io.related_file_path(odm_textured_model_obj, postfix="_unaligned")
+            odm_textured_model_glb = os.path.join(r['out_dir'], tree.odm_textured_model_glb)
+            has_glb = args.gltf and r['primary'] and (not r['nadir'] or args.skip_3dmodel)
+
+            def write_glb():
+                log.ODM_INFO("Generating glTF Binary")
+                try:
+                    export_glb(odm_textured_model_obj, odm_textured_model_glb, rtc=reconstruction.get_proj_offset(), _info=log.ODM_INFO)
+                except Exception as e:
+                    log.ODM_WARNING(str(e))
 
             if not io.file_exists(odm_textured_model_obj) or self.rerun():
                 log.ODM_INFO('Writing MVS Textured file in: %s'
@@ -87,6 +96,10 @@ class ODMMvsTexStage(types.ODM_Stage):
 
                 if os.path.isfile(unaligned_obj):
                     os.unlink(unaligned_obj)
+
+                # Made again below. A missing one tells a resumed run that it was not finished.
+                if has_glb and os.path.isfile(odm_textured_model_glb):
+                    os.unlink(odm_textured_model_glb)
 
                 # Format arguments to fit Mvs-Texturing app
                 skipGlobalSeamLeveling = ""
@@ -139,22 +152,13 @@ class ODMMvsTexStage(types.ODM_Stage):
 
                 if r['primary'] and (not r['nadir'] or args.skip_3dmodel):
                     # GlTF?
-                    if args.gltf:
-                        log.ODM_INFO("Generating glTF Binary")
-                        odm_textured_model_glb = os.path.join(r['out_dir'], tree.odm_textured_model_glb)
-            
-                        def export_glb():
-                            try:
-                                obj2glb(odm_textured_model_obj, odm_textured_model_glb, rtc=reconstruction.get_proj_offset(), _info=log.ODM_INFO)
-                            except Exception as e:
-                                log.ODM_WARNING(str(e))
-
+                    if has_glb:
                         if args.texturing_single_material:
                             # The files it reads are replaced below
-                            export_glb()
+                            write_glb()
                         else:
                             # Mostly uses a single core, don't make later stages wait for it
-                            concurrency.start_background_task(outputs, 'textured_model_glb', export_glb)
+                            concurrency.start_background_task(outputs, 'textured_model_glb', write_glb)
 
                     # Single material?
                     if args.texturing_single_material:
@@ -191,6 +195,10 @@ class ODMMvsTexStage(types.ODM_Stage):
             else:
                 log.ODM_WARNING('Found a valid ODM Texture file in: %s'
                                 % odm_textured_model_obj)
+
+                # It is written during later stages, so a previous run can have stopped before it was done
+                if has_glb and not io.file_exists(odm_textured_model_glb):
+                    concurrency.start_background_task(outputs, 'textured_model_glb', write_glb)
 
         def texture_all():
             # The primary 3D and 2.5D models are independent. Other bands reuse the
