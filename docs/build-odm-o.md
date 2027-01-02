@@ -43,7 +43,15 @@ memory=20GB
 Then run `wsl --shutdown` and start Docker Desktop again. With the Hyper-V backend, set the memory in
 Docker Desktop instead: Settings > Resources.
 
-If a job still runs out of memory, see [Memory use in ODM-o](memory.md).
+### When a job runs out of memory
+
+Try these in order:
+
+1. Give Docker more memory, as above.
+2. Add `--memory-saver`. It takes longer, and can lose fine detail in the full 3D model.
+3. Add `--skip-3dmodel`, if you do not need the full 3D model.
+4. Consider `--orthophoto-direct`. It makes no 2.5D mesh or textures, but its orthophoto differs from
+   the usual one; see [Options added by ODM-o](#options-added-by-odm-o).
 
 ### Keep projects inside Docker
 
@@ -97,7 +105,7 @@ have these. `docker run --rm odm-o --help` shows all of them in full.
 | `--pc-depth-tries` | Fewer tries are faster but noisier. Processor only |
 | `--pc-depth-maps-cover` | Computes fewer depth maps: much faster with high overlap, but heights are less accurate. Not for precise measurements. Processor only |
 | `--skip-pointcloud-export` | Does not save the full point cloud |
-| `--memory-saver` | Uses less memory and takes longer. See [Memory use in ODM-o](memory.md) |
+| `--memory-saver` | Uses less memory and takes longer. Tests: [memory saver notes](memory-saver-notes.md) |
 
 `scripts/early_features.py` is a separate program that
 [starts while photos are uploading](../README.md#start-while-photos-are-uploading).
@@ -211,7 +219,7 @@ own name and app ID, so it sits beside an official ODM installation without repl
 | `bad interpreter` or `\r: command not found` when building or starting the image | Line endings were converted when cloning. Clone again with `-c core.autocrlf=false` |
 | The image build is killed or runs out of memory | Add `--build-arg CMAKE_BUILD_PARALLEL_LEVEL=3` |
 | A Docker error about the `nvidia` driver or `--gpus` | Docker cannot reach a card. Leave out `--gpus all`, or `-f docker-compose.gpu.yml` for WebODM |
-| A job stops with exit code 137 or `Killed` | It ran out of memory. See [Memory use in ODM-o](memory.md) |
-| The card is not used | Check `docker run --rm --gpus all --entrypoint nvidia-smi odm-o`. Feature detection also needs `--feature-type sift` |
+| A job stops with exit code 137 or `Killed` | See [When a job runs out of memory](#when-a-job-runs-out-of-memory) |
+| The card is not used | Check `docker run --rm --gpus all --entrypoint nvidia-smi odm-o`. Feature detection also needs `--feature-type sift`. `--no-gpu` turns the card off |
 | The app or WebODM cannot find the image | It has to be named `odm-o` |
 | `DLL load failed` in the Windows build | Another program's libraries are on `PATH`. Use a plain Windows `PATH` |
