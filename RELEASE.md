@@ -1,5 +1,8 @@
 # Releasing ODM
 
+> This is how official ODM is released. ODM-o has no releases or published images: it is built from
+> source, see [docs/build-odm-o.md](docs/build-odm-o.md).
+
 This document describes how a versioned ODM release is produced and how to
 verify that every artifact actually shipped.
 

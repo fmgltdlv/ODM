@@ -101,11 +101,17 @@ from a browser with WebODM and NodeODM, see
 
 ## Documentation
 
-See http://docs.opendronemap.org for tutorials and more guides.
+ODM-o:
+
+- [Building and running ODM-o](docs/build-odm-o.md), with its added options and common problems
+- [Memory use](docs/memory.md)
+- [GPU use](docs/gpu.md)
+
+For everything that is the same as in official ODM, see https://docs.opendronemap.org.
 
 ## Forum
 
-We have a vibrant [community forum](https://community.opendronemap.org/). You can [search it](https://community.opendronemap.org/search?expanded=true) for issues you might be having with ODM and you can post questions there. We encourage users of ODM to participate in the forum and to engage with fellow drone mapping users.
+OpenDroneMap has a vibrant [community forum](https://community.opendronemap.org/). You can [search it](https://community.opendronemap.org/search?expanded=true) for issues you might be having with ODM and you can post questions there. First check that the problem also happens in official ODM, as the forum does not support ODM-o. We encourage users of ODM to participate in the forum and to engage with fellow drone mapping users.
 
 ## Windows Setup
 
@@ -126,9 +132,9 @@ With an NVIDIA card (CUDA 12 capable), ODM-o uses it for feature detection, matc
 the point visibility check, depth maps and point filtering. Meshing, texturing and the orthophoto
 run on the processor. On a 729 photo site, on a 4 core PC with a GTX 1050 Ti (4 GB), a job took
 59:14 with the card and 1:54:40 without it (one run each). Maps made with the card sat about 6 cm
-higher against surveyed points, with the same horizontal accuracy.
+higher against surveyed points, with the same horizontal accuracy. More in [GPU use](docs/gpu.md).
 
-- Docker: build from `gpu.Dockerfile` and pass `--gpus all`.
+- Docker: build from `gpu.Dockerfile` and pass `--gpus all`. Docker Desktop must use WSL2, not Hyper-V.
 - Windows: build with the `gpu` environment.
 - Feature detection uses the card only with `--feature-type sift`.
 - `--no-gpu` turns the card off.

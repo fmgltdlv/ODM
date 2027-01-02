@@ -14,12 +14,18 @@ cd odm-o
 
 ## Docker (recommended)
 
-Needs Docker Desktop with the WSL2 backend. An NVIDIA card is optional: the same image works
-with and without one. To use a card, its driver must support CUDA 12.
+Needs Docker Desktop on Windows, or Docker on Linux. An NVIDIA card is optional: the same image works
+with and without one. To use a card, its driver must support CUDA 12, and Docker Desktop must use the
+WSL2 backend (Settings > General). With the Hyper-V backend, Docker cannot reach the card and ODM-o runs
+on the processor. The current image has not been tested on Hyper-V. On Linux, using a card needs the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
 ```powershell
 docker build -f gpu.Dockerfile -t odm-o .
 ```
+
+This compiles everything from source, so it takes a while and needs a lot of memory. If it stops for
+lack of memory, compile fewer files at a time by adding `--build-arg CMAKE_BUILD_PARALLEL_LEVEL=3`.
 
 Without an NVIDIA card, leave out `--gpus all` below. `Dockerfile` builds an image without any card
 support; most people do not need it.
@@ -34,7 +40,10 @@ Windows (whole computer). To set the limit, create `%UserProfile%\.wslconfig`:
 memory=20GB
 ```
 
-Then run `wsl --shutdown` and start Docker Desktop again.
+Then run `wsl --shutdown` and start Docker Desktop again. With the Hyper-V backend, set the memory in
+Docker Desktop instead: Settings > Resources.
+
+If a job still runs out of memory, see [Memory use in ODM-o](memory.md).
 
 ### Keep projects inside Docker
 
@@ -62,16 +71,36 @@ Delete the volume when the results are safe: `docker volume rm odm-data`.
 
 ### Options used in the speed tests
 
-The tests used drone photos with RTK positions. These options go after `site1`:
+The tests used drone photos with RTK positions. These options go after `site1`, on the same line:
 
 ```
---sfm-algorithm triangulation --gps-accuracy 0.05 --feature-type sift --feature-quality high
---min-num-features 13000 --matcher-neighbors 8 --pc-quality medium --orthophoto-resolution 1.12
---tiles --max-concurrency 4
+--sfm-algorithm triangulation --gps-accuracy 0.05 --feature-type sift --feature-quality high --min-num-features 13000 --matcher-type flann --matcher-neighbors 8 --pc-quality medium --skip-3dmodel --mesh-size 400000 --mesh-octree-depth 12 --crop 3 --orthophoto-resolution 1.12 --orthophoto-compression DEFLATE --gltf --tiles --build-overviews --cog --max-concurrency 4
 ```
 
-`--feature-type sift` is what lets feature detection use the card. Set `--max-concurrency` to the
-number of processor cores.
+- Without RTK positions, leave out `--sfm-algorithm triangulation --gps-accuracy 0.05`.
+- `--skip-3dmodel` leaves out the full 3D model. Remove it if you need one.
+- `--feature-type sift` is what lets feature detection use the card.
+- Set `--max-concurrency` to the number of processor cores.
+- The tests also limited the map to an outline of the site, with `--boundary`.
+
+### Options added by ODM-o
+
+The [official list of options](https://docs.opendronemap.org/arguments/) also applies, but does not
+have these. `docker run --rm odm-o --help` shows all of them in full.
+
+| Option | What it does |
+|---|---|
+| `--best-resolution` | Makes the orthophoto at the best resolution the photos support |
+| `--orthophoto-direct` | Draws the orthophoto without a 2.5D mesh and textures: faster, but moving objects are kept more often, and there is no 2.5D model |
+| `--orthophoto-direct-agreement` | With `--orthophoto-direct`: how much of what moved during the flight is removed |
+| `--orthophoto-direct-whole-objects` | With `--orthophoto-direct`: shows vehicles either whole or not at all |
+| `--pc-depth-tries` | Fewer tries are faster but noisier. Processor only |
+| `--pc-depth-maps-cover` | Computes fewer depth maps: much faster with high overlap, but heights are less accurate. Not for precise measurements. Processor only |
+| `--skip-pointcloud-export` | Does not save the full point cloud |
+| `--memory-saver` | Uses less memory and takes longer. See [Memory use in ODM-o](memory.md) |
+
+`scripts/early_features.py` is a separate program that
+[starts while photos are uploading](../README.md#start-while-photos-are-uploading).
 
 ## The ODM-o app (Windows)
 
@@ -174,3 +203,15 @@ pixi run -e gpu --frozen dist
 
 The installer is written to `dist\` as `ODM-o_Setup_<version>.exe`. It installs to `C:\ODM-o` with its
 own name and app ID, so it sits beside an official ODM installation without replacing it.
+
+## If something goes wrong
+
+| What you see | Likely cause and fix |
+|---|---|
+| `bad interpreter` or `\r: command not found` when building or starting the image | Line endings were converted when cloning. Clone again with `-c core.autocrlf=false` |
+| The image build is killed or runs out of memory | Add `--build-arg CMAKE_BUILD_PARALLEL_LEVEL=3` |
+| A Docker error about the `nvidia` driver or `--gpus` | Docker cannot reach a card. Leave out `--gpus all`, or `-f docker-compose.gpu.yml` for WebODM |
+| A job stops with exit code 137 or `Killed` | It ran out of memory. See [Memory use in ODM-o](memory.md) |
+| The card is not used | Check `docker run --rm --gpus all --entrypoint nvidia-smi odm-o`. Feature detection also needs `--feature-type sift` |
+| The app or WebODM cannot find the image | It has to be named `odm-o` |
+| `DLL load failed` in the Windows build | Another program's libraries are on `PATH`. Use a plain Windows `PATH` |
